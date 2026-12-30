@@ -1,0 +1,18 @@
+schema_version = 3
+
+[project]
+uuid = "69cf249d-96bb-446d-b5c6-c71b9e396f08"
+name = "bloodjev"
+
+[ledgers.taskledger.mounts.data]
+storage = "external"
+root = "../ledger"
+
+[ledgers.taskledger.mounts.runtime]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.logs]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.indexes]
+storage = "cache"

@@ -1,0 +1,214 @@
+namespace bloodjev
+
+@derive(Copy, Eq, Show)
+pub enum PolicyRejection {
+    MissingConfidence,
+    ConfidenceBelowMinimum,
+    ProbabilityBelowMinimum,
+    ProbabilityAboveMaximum,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyError {
+    InvalidThreshold,
+    InvalidSignal,
+    IncompatiblePolicy,
+}
+
+@derive(Copy, Eq, Show)
+enum PolicyCheck {
+    Pass,
+    Reject(PolicyRejection),
+}
+
+pub enum PolicyOutcome {
+    Accepted(Judgment),
+    Rejected(PolicyRejection),
+}
+
+fn validate_threshold(value: f64) -> Result<(), PolicyError> {
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0 {
+        return .Err(.InvalidThreshold)
+    }
+    .Ok(())
+}
+
+fn validate_signal(value: f64) -> Result<(), PolicyError> {
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0 {
+        return .Err(.InvalidSignal)
+    }
+    .Ok(())
+}
+
+fn check_confidence(minimum: f64, confidence: Option<f64>) -> Result<PolicyCheck, PolicyError> {
+    validate_threshold(minimum)?
+    let .Some(observed) = confidence else {
+        return .Ok(.Reject(.MissingConfidence))
+    }
+    validate_signal(observed)?
+    if observed < minimum {
+        .Ok(.Reject(.ConfidenceBelowMinimum))
+    } else {
+        .Ok(.Pass)
+    }
+}
+
+fn check_probability(kind: PolicyKind, threshold: f64, value: f64) -> Result<PolicyCheck, PolicyError> {
+    validate_threshold(threshold)?
+    validate_signal(value)?
+    match kind {
+        .ProbabilityAtLeast => {
+            if value < threshold {
+                .Ok(.Reject(.ProbabilityBelowMinimum))
+            } else {
+                .Ok(.Pass)
+            }
+        },
+        .ProbabilityAtMost => {
+            if value > threshold {
+                .Ok(.Reject(.ProbabilityAboveMaximum))
+            } else {
+                .Ok(.Pass)
+            }
+        },
+        .Confidence => .Err(.IncompatiblePolicy),
+    }
+}
+
+fn make_outcome(move judgment: Judgment, check: PolicyCheck) -> PolicyOutcome {
+    match check {
+        .Pass => .Accepted(judgment),
+        .Reject(reason) => .Rejected(reason),
+    }
+}
+
+pub fn apply_policy(policy: PolicyContract, move judgment: Judgment) -> Result<PolicyOutcome, PolicyError> {
+    match move judgment {
+        .Noul(result) => {
+            let check = check_probability(policy.kind, policy.threshold, result.value)?
+            .Ok(make_outcome(.Noul(result), check))
+        },
+        .Choice(result) => {
+            if policy.kind != .Confidence {
+                return .Err(.IncompatiblePolicy)
+            }
+            let check = check_confidence(policy.threshold, .Some(result.confidence))?
+            .Ok(make_outcome(.Choice(result), check))
+        },
+        .Score(result) => {
+            if policy.kind != .Confidence {
+                return .Err(.IncompatiblePolicy)
+            }
+            let check = check_confidence(policy.threshold, .Some(result.confidence))?
+            .Ok(make_outcome(.Score(result), check))
+        },
+    }
+}
+
+test "confidence policy compares inclusively and rejects missing confidence" {
+    assert check_confidence(0.7, .Some(0.69)) == .Ok(.Reject(.ConfidenceBelowMinimum))
+    assert check_confidence(0.7, .Some(0.7)) == .Ok(.Pass)
+    assert check_confidence(0.7, .Some(0.71)) == .Ok(.Pass)
+    assert check_confidence(0.7, .None) == .Ok(.Reject(.MissingConfidence))
+}
+
+test "probability policy compares inclusively in both directions" {
+    assert check_probability(.ProbabilityAtLeast, 0.6, 0.59) == .Ok(.Reject(.ProbabilityBelowMinimum))
+    assert check_probability(.ProbabilityAtLeast, 0.6, 0.6) == .Ok(.Pass)
+    assert check_probability(.ProbabilityAtLeast, 0.6, 0.61) == .Ok(.Pass)
+    assert check_probability(.ProbabilityAtMost, 0.6, 0.61) == .Ok(.Reject(.ProbabilityAboveMaximum))
+    assert check_probability(.ProbabilityAtMost, 0.6, 0.6) == .Ok(.Pass)
+    assert check_probability(.ProbabilityAtMost, 0.6, 0.59) == .Ok(.Pass)
+}
+
+test "policy rejects invalid thresholds, signals, and incompatible types" {
+    assert check_confidence(1.1, .Some(0.8)).is_err()
+    assert check_confidence(0.5, .Some(std.f64.NAN)).is_err()
+    assert check_probability(.ProbabilityAtLeast, -0.1, 0.8).is_err()
+    assert check_probability(.ProbabilityAtMost, 0.8, std.f64.INFINITY).is_err()
+
+    let .Ok(noul) = NoulResult.new(0.5) else {
+        assert false
+        return
+    }
+    let confidence = PolicyContract { name: "confidence", kind: .Confidence, threshold: 0.7 }
+    assert apply_policy(confidence, .Noul(noul)).is_err()
+
+    let choices = ["billing", "engineering"]
+    let probabilities: Vec<ChoiceProbability> = []
+    probabilities.push(ChoiceProbability { label: "billing", value: 0.5 })
+    probabilities.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    let .Ok(choice) = ChoiceResult.new("billing", 0.8, move probabilities, choices) else {
+        assert false
+        return
+    }
+    let probability = PolicyContract { name: "probability", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    assert apply_policy(probability, .Choice(choice)).is_err()
+}
+
+test "rejected policy outcome contains no actionable judgment" {
+    let .Ok(noul) = NoulResult.new(0.49) else {
+        assert false
+        return
+    }
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let .Ok(outcome) = apply_policy(policy, .Noul(noul)) else {
+        assert false
+        return
+    }
+    match outcome {
+        .Rejected(reason) => assert reason == .ProbabilityBelowMinimum,
+        .Accepted(_) => assert false,
+    }
+}
+
+test "accepted policy outcome preserves the judgment" {
+    let .Ok(noul) = NoulResult.new(0.5) else {
+        assert false
+        return
+    }
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let .Ok(outcome) = apply_policy(policy, .Noul(noul)) else {
+        assert false
+        return
+    }
+    match outcome {
+        .Accepted(.Noul(result)) => assert result.value == 0.5,
+        .Accepted(_) => assert false,
+        .Rejected(_) => assert false,
+    }
+}
+
+test "confidence policy applies to Choice and Score judgments" {
+    let choices = ["billing", "engineering"]
+    let choice_probabilities: Vec<ChoiceProbability> = []
+    choice_probabilities.push(ChoiceProbability { label: "billing", value: 0.5 })
+    choice_probabilities.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    let .Ok(choice) = ChoiceResult.new("billing", 0.8, move choice_probabilities, choices) else {
+        assert false
+        return
+    }
+    let choice_policy = PolicyContract { name: "confidence", kind: .Confidence, threshold: 0.8 }
+    let .Ok(choice_outcome) = apply_policy(choice_policy, .Choice(choice)) else {
+        assert false
+        return
+    }
+    assert choice_outcome is .Accepted(_)
+
+    let legend: Vec<ScoreLevel> = []
+    legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let score_probabilities: Vec<ScoreProbability> = []
+    score_probabilities.push(ScoreProbability { index: 0, value: 0.4 })
+    score_probabilities.push(ScoreProbability { index: 1, value: 0.6 })
+    let .Ok(score) = ScoreResult.new(0.6, 0.8, move score_probabilities, move legend) else {
+        assert false
+        return
+    }
+    let score_policy = PolicyContract { name: "confidence", kind: .Confidence, threshold: 0.8 }
+    let .Ok(score_outcome) = apply_policy(score_policy, .Score(score)) else {
+        assert false
+        return
+    }
+    assert score_outcome is .Accepted(_)
+}

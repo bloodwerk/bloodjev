@@ -1,0 +1,29 @@
+namespace bloodjev
+
+@derive(Copy, Eq, Show)
+pub struct ProviderCapabilities {
+    pub noul: bool
+    pub choice: bool
+    pub score: bool
+    pub max_choice_options: u64
+    pub max_score_levels: u64
+}
+
+pub enum FakeResponse {
+    Judgment(Judgment),
+    Failure,
+}
+
+pub struct FakeProvider {
+    capabilities: ProviderCapabilities
+    response: FakeResponse
+    calls: u64
+}
+
+pub fn FakeProvider.new(capabilities: ProviderCapabilities, move response: FakeResponse) -> FakeProvider {
+    FakeProvider { capabilities, response, calls: 0 }
+}
+
+priv fn fake_call_count(provider: FakeProvider) -> u64 {
+    provider.calls
+}

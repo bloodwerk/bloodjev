@@ -1,0 +1,423 @@
+namespace bloodjev
+
+const PROBABILITY_SUM_TOLERANCE: f64 = 0.000001
+
+@derive(Copy, Eq, Show)
+pub enum JudgmentError {
+    NonFinite,
+    ProbabilityOutOfRange,
+    ConfidenceOutOfRange,
+    DistributionNotNormalized,
+    InvalidChoiceDomain,
+    DuplicateChoiceLabel,
+    DuplicateChoiceProbability,
+    IncompleteChoiceDistribution,
+    UnknownChoice,
+    ChoiceNotMostLikely,
+    InvalidScoreLegend,
+    DuplicateScoreIndex,
+    IncompleteScoreDistribution,
+    ScoreOutOfRange,
+    ScoreMismatch,
+}
+
+pub struct ChoiceProbability {
+    pub label: str
+    pub value: f64
+}
+
+@derive(Copy)
+pub struct ScoreProbability {
+    pub index: u64
+    pub value: f64
+}
+
+pub struct ScoreLevel {
+    pub index: u64
+    pub value: std.json.Value
+}
+
+@derive(Copy)
+pub struct NoulResult {
+    value: f64
+}
+
+pub struct ChoiceResult {
+    value: str
+    confidence: f64
+    probabilities: Vec<ChoiceProbability>
+}
+
+pub struct ScoreResult {
+    value: f64
+    confidence: f64
+    probabilities: Vec<ScoreProbability>
+    legend: Vec<ScoreLevel>
+}
+
+pub enum Judgment {
+    Noul(NoulResult),
+    Choice(ChoiceResult),
+    Score(ScoreResult),
+}
+
+fn validate_probability(value: f64) -> Result<(), JudgmentError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    if value < 0.0 || value > 1.0 {
+        return .Err(.ProbabilityOutOfRange)
+    }
+    .Ok(())
+}
+
+fn validate_confidence(value: f64) -> Result<(), JudgmentError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    if value < 0.0 || value > 1.0 {
+        return .Err(.ConfidenceOutOfRange)
+    }
+    .Ok(())
+}
+
+fn validate_distribution_sum(total: f64) -> Result<(), JudgmentError> {
+    if !std.f64.is_finite(total) {
+        return .Err(.NonFinite)
+    }
+    if std.f64.abs(total - 1.0) > PROBABILITY_SUM_TOLERANCE {
+        return .Err(.DistributionNotNormalized)
+    }
+    .Ok(())
+}
+
+pub fn NoulResult.new(value: f64) -> Result<NoulResult, JudgmentError> {
+    match validate_probability(value) {
+        .Ok(()) => .Ok(NoulResult { value }),
+        .Err(error) => .Err(error),
+    }
+}
+
+pub fn ChoiceResult.new(
+    value: str,
+    confidence: f64,
+    move probabilities: Vec<ChoiceProbability>,
+    choices: [str],
+) -> Result<ChoiceResult, JudgmentError> {
+    if choices.len() < 2 || choices.len() > 255 {
+        return .Err(.InvalidChoiceDomain)
+    }
+    match validate_confidence(confidence) {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error),
+    }
+
+    let seen_choices: Vec<str> = []
+    for choice in choices {
+        if choice.trim().is_empty() {
+            return .Err(.InvalidChoiceDomain)
+        }
+        if seen_choices.contains(choice.clone()) {
+            return .Err(.DuplicateChoiceLabel)
+        }
+        seen_choices.push(choice.clone())
+    }
+
+    if probabilities.len() != choices.len() {
+        return .Err(.IncompleteChoiceDistribution)
+    }
+    let seen_probabilities: Vec<str> = []
+    let total = 0.0
+    let maximum = 0.0
+    let selected_probability: Option<f64> = .None
+    for probability in probabilities {
+        if probability.label.trim().is_empty() {
+            return .Err(.InvalidChoiceDomain)
+        }
+        if seen_probabilities.contains(probability.label.clone()) {
+            return .Err(.DuplicateChoiceProbability)
+        }
+        seen_probabilities.push(probability.label.clone())
+        match validate_probability(probability.value) {
+            .Ok(()) => (),
+            .Err(error) => return .Err(error),
+        }
+
+        let declared = false
+        for choice in choices {
+            if choice == probability.label {
+                declared = true
+            }
+        }
+        if !declared {
+            return .Err(.IncompleteChoiceDistribution)
+        }
+        if probability.label == value {
+            selected_probability = .Some(probability.value)
+        }
+        if probability.value > maximum {
+            maximum = probability.value
+        }
+        total += probability.value
+    }
+    match validate_distribution_sum(total) {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error),
+    }
+
+    let .Some(selected) = selected_probability else {
+        return .Err(.UnknownChoice)
+    }
+    if selected < maximum {
+        return .Err(.ChoiceNotMostLikely)
+    }
+
+    .Ok(ChoiceResult { value: value.clone(), confidence, probabilities })
+}
+
+pub fn ScoreResult.new(
+    value: f64,
+    confidence: f64,
+    move probabilities: Vec<ScoreProbability>,
+    move legend: Vec<ScoreLevel>,
+) -> Result<ScoreResult, JudgmentError> {
+    if legend.len() < 2 || legend.len() > 10 {
+        return .Err(.InvalidScoreLegend)
+    }
+    match validate_confidence(confidence) {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error),
+    }
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    let maximum_score = (legend.len() - 1).to_f64()
+    if value < 0.0 || value > maximum_score {
+        return .Err(.ScoreOutOfRange)
+    }
+
+    let seen_legend: Vec<u64> = []
+    for level in legend {
+        if level.index >= legend.len() {
+            return .Err(.InvalidScoreLegend)
+        }
+        if seen_legend.contains(level.index) {
+            return .Err(.DuplicateScoreIndex)
+        }
+        seen_legend.push(level.index)
+    }
+
+    if probabilities.len() != legend.len() {
+        return .Err(.IncompleteScoreDistribution)
+    }
+    let seen_probabilities: Vec<u64> = []
+    let total = 0.0
+    for probability in probabilities {
+        if probability.index >= legend.len() {
+            return .Err(.IncompleteScoreDistribution)
+        }
+        if seen_probabilities.contains(probability.index) {
+            return .Err(.DuplicateScoreIndex)
+        }
+        seen_probabilities.push(probability.index)
+        match validate_probability(probability.value) {
+            .Ok(()) => (),
+            .Err(error) => return .Err(error),
+        }
+        total += probability.value
+    }
+    for level in legend {
+        if !seen_probabilities.contains(level.index) {
+            return .Err(.IncompleteScoreDistribution)
+        }
+    }
+    match validate_distribution_sum(total) {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error),
+    }
+
+    let expected_score = 0.0
+    for probability in probabilities {
+        expected_score += probability.index.to_f64() * probability.value
+    }
+    if std.f64.abs(value - expected_score) > PROBABILITY_SUM_TOLERANCE {
+        return .Err(.ScoreMismatch)
+    }
+
+    .Ok(ScoreResult { value, confidence, probabilities, legend })
+}
+
+test "noul result validates finite probability boundaries" {
+    assert NoulResult.new(0.0).is_ok()
+    assert NoulResult.new(-0.0).is_ok()
+    assert NoulResult.new(1.0).is_ok()
+    assert NoulResult.new(-0.01).is_err()
+    assert NoulResult.new(1.01).is_err()
+    assert NoulResult.new(std.f64.NAN).is_err()
+    assert NoulResult.new(std.f64.INFINITY).is_err()
+}
+
+test "choice validates complete normalized distributions and ties" {
+    let choices = ["billing", "engineering"]
+    let tied: Vec<ChoiceProbability> = []
+    tied.push(ChoiceProbability { label: "billing", value: 0.5 })
+    tied.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    let accepted = ChoiceResult.new("billing", 0.7, move tied, choices)
+    assert accepted.is_ok()
+
+    let incomplete: Vec<ChoiceProbability> = []
+    incomplete.push(ChoiceProbability { label: "billing", value: 1.0 })
+    assert ChoiceResult.new("billing", 1.0, move incomplete, choices).is_err()
+
+    let duplicate: Vec<ChoiceProbability> = []
+    duplicate.push(ChoiceProbability { label: "billing", value: 0.5 })
+    duplicate.push(ChoiceProbability { label: "billing", value: 0.5 })
+    assert ChoiceResult.new("billing", 1.0, move duplicate, choices).is_err()
+
+    let unnormalized: Vec<ChoiceProbability> = []
+    unnormalized.push(ChoiceProbability { label: "billing", value: 0.5 })
+    unnormalized.push(ChoiceProbability { label: "engineering", value: 0.499 })
+    assert ChoiceResult.new("billing", 1.0, move unnormalized, choices).is_err()
+
+    let non_maximum: Vec<ChoiceProbability> = []
+    non_maximum.push(ChoiceProbability { label: "billing", value: 0.4 })
+    non_maximum.push(ChoiceProbability { label: "engineering", value: 0.6 })
+    assert ChoiceResult.new("billing", 0.9, move non_maximum, choices).is_err()
+
+    let approximate: Vec<ChoiceProbability> = []
+    approximate.push(ChoiceProbability { label: "billing", value: 0.5 })
+    approximate.push(ChoiceProbability { label: "engineering", value: 0.4999995 })
+    assert ChoiceResult.new("billing", 0.9, move approximate, choices).is_ok()
+}
+
+test "choice rejects invalid labels, confidence, and probability values" {
+    let duplicate_choices = ["billing", "billing"]
+    let distribution: Vec<ChoiceProbability> = []
+    distribution.push(ChoiceProbability { label: "billing", value: 0.5 })
+    distribution.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    assert ChoiceResult.new("billing", 0.9, move distribution, duplicate_choices).is_err()
+
+    let choices = ["billing", "engineering"]
+    let out_of_range: Vec<ChoiceProbability> = []
+    out_of_range.push(ChoiceProbability { label: "billing", value: 1.1 })
+    out_of_range.push(ChoiceProbability { label: "engineering", value: -0.1 })
+    assert ChoiceResult.new("billing", 0.9, move out_of_range, choices).is_err()
+
+    let invalid_confidence: Vec<ChoiceProbability> = []
+    invalid_confidence.push(ChoiceProbability { label: "billing", value: 0.5 })
+    invalid_confidence.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    assert ChoiceResult.new("billing", 1.1, move invalid_confidence, choices).is_err()
+
+    let unknown_choice: Vec<ChoiceProbability> = []
+    unknown_choice.push(ChoiceProbability { label: "billing", value: 0.5 })
+    unknown_choice.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    assert ChoiceResult.new("missing", 0.9, move unknown_choice, choices).is_err()
+}
+
+test "score validates expected range and complete indexed distributions" {
+    let legend: Vec<ScoreLevel> = []
+    legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "normal" } })
+    legend.push(ScoreLevel { index: 2, value: std.json.Value.Str { value: "urgent" } })
+    let probabilities: Vec<ScoreProbability> = []
+    probabilities.push(ScoreProbability { index: 0, value: 0.0 })
+    probabilities.push(ScoreProbability { index: 1, value: 0.52 })
+    probabilities.push(ScoreProbability { index: 2, value: 0.48 })
+    assert ScoreResult.new(1.48, 0.28, move probabilities, move legend).is_ok()
+
+    let short_probabilities: Vec<ScoreProbability> = []
+    short_probabilities.push(ScoreProbability { index: 0, value: 0.5 })
+    short_probabilities.push(ScoreProbability { index: 1, value: 0.5 })
+    let two_levels: Vec<ScoreLevel> = []
+    two_levels.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    two_levels.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    assert ScoreResult.new(1.1, 0.8, move short_probabilities, move two_levels).is_err()
+}
+
+test "score rejects duplicate indexes, non-finite values, and invalid confidence" {
+    let legend: Vec<ScoreLevel> = []
+    legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+
+    let duplicate: Vec<ScoreProbability> = []
+    duplicate.push(ScoreProbability { index: 0, value: 0.5 })
+    duplicate.push(ScoreProbability { index: 0, value: 0.5 })
+    assert ScoreResult.new(0.5, 0.8, move duplicate, move legend).is_err()
+
+    let non_finite_score_legend: Vec<ScoreLevel> = []
+    non_finite_score_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    non_finite_score_legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let non_finite_score_probabilities: Vec<ScoreProbability> = []
+    non_finite_score_probabilities.push(ScoreProbability { index: 0, value: 0.5 })
+    non_finite_score_probabilities.push(ScoreProbability { index: 1, value: 0.5 })
+    assert ScoreResult.new(std.f64.NAN, 0.8, move non_finite_score_probabilities, move non_finite_score_legend).is_err()
+
+    let invalid_confidence_legend: Vec<ScoreLevel> = []
+    invalid_confidence_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    invalid_confidence_legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let invalid_confidence_probabilities: Vec<ScoreProbability> = []
+    invalid_confidence_probabilities.push(ScoreProbability { index: 0, value: 0.5 })
+    invalid_confidence_probabilities.push(ScoreProbability { index: 1, value: 0.5 })
+    assert ScoreResult.new(0.5, std.f64.INFINITY, move invalid_confidence_probabilities, move invalid_confidence_legend).is_err()
+}
+
+test "choice rejects non-finite probabilities and undeclared labels" {
+    let choices = ["billing", "engineering"]
+    let non_finite: Vec<ChoiceProbability> = []
+    non_finite.push(ChoiceProbability { label: "billing", value: std.f64.NAN })
+    non_finite.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    assert ChoiceResult.new("billing", 0.9, move non_finite, choices).is_err()
+
+    let undeclared: Vec<ChoiceProbability> = []
+    undeclared.push(ChoiceProbability { label: "billing", value: 0.5 })
+    undeclared.push(ChoiceProbability { label: "other", value: 0.5 })
+    assert ChoiceResult.new("billing", 0.9, move undeclared, choices).is_err()
+}
+
+test "score rejects invalid legend indexes and non-normalized distributions" {
+    let duplicate_legend: Vec<ScoreLevel> = []
+    duplicate_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    duplicate_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "high" } })
+    let duplicate_legend_probabilities: Vec<ScoreProbability> = []
+    duplicate_legend_probabilities.push(ScoreProbability { index: 0, value: 0.5 })
+    duplicate_legend_probabilities.push(ScoreProbability { index: 1, value: 0.5 })
+    assert ScoreResult.new(0.5, 0.8, move duplicate_legend_probabilities, move duplicate_legend).is_err()
+
+    let legend: Vec<ScoreLevel> = []
+    legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let unnormalized: Vec<ScoreProbability> = []
+    unnormalized.push(ScoreProbability { index: 0, value: 0.4 })
+    unnormalized.push(ScoreProbability { index: 1, value: 0.5 })
+    assert ScoreResult.new(0.5, 0.8, move unnormalized, move legend).is_err()
+
+    let invalid_legend: Vec<ScoreLevel> = []
+    invalid_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    invalid_legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let invalid_index: Vec<ScoreProbability> = []
+    invalid_index.push(ScoreProbability { index: 0, value: 0.5 })
+    invalid_index.push(ScoreProbability { index: 2, value: 0.5 })
+    assert ScoreResult.new(0.5, 0.8, move invalid_index, move invalid_legend).is_err()
+}
+
+test "score value matches probability-weighted level position" {
+    let good_legend: Vec<ScoreLevel> = []
+    good_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    good_legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "normal" } })
+    good_legend.push(ScoreLevel { index: 2, value: std.json.Value.Str { value: "high" } })
+    let good_probabilities: Vec<ScoreProbability> = []
+    good_probabilities.push(ScoreProbability { index: 0, value: 0.1 })
+    good_probabilities.push(ScoreProbability { index: 1, value: 0.1 })
+    good_probabilities.push(ScoreProbability { index: 2, value: 0.8 })
+    assert ScoreResult.new(1.7, 0.9, move good_probabilities, move good_legend).is_ok()
+
+    let inconsistent_legend: Vec<ScoreLevel> = []
+    inconsistent_legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    inconsistent_legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "normal" } })
+    inconsistent_legend.push(ScoreLevel { index: 2, value: std.json.Value.Str { value: "high" } })
+    let inconsistent_probabilities: Vec<ScoreProbability> = []
+    inconsistent_probabilities.push(ScoreProbability { index: 0, value: 0.1 })
+    inconsistent_probabilities.push(ScoreProbability { index: 1, value: 0.1 })
+    inconsistent_probabilities.push(ScoreProbability { index: 2, value: 0.8 })
+    assert ScoreResult.new(1.6, 0.9, move inconsistent_probabilities, move inconsistent_legend).is_err()
+}

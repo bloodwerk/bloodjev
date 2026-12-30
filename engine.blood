@@ -1,0 +1,273 @@
+namespace bloodjev
+
+@derive(Copy, Eq, Show)
+pub enum ExecutionError {
+    UnsupportedPrimitive { primitive: PrimitiveKind },
+    ChoiceLimitExceeded { maximum: u64 },
+    ScoreLimitExceeded { maximum: u64 },
+    FakeFailure,
+    InvalidFakeResult,
+    ResponseKindMismatch,
+}
+
+pub struct FakeExecution {
+    pub call_count: u64
+    pub result: Result<Judgment, ExecutionError>
+}
+
+fn check_capabilities(capabilities: ProviderCapabilities, decision: DecisionContract) -> Result<(), ExecutionError> {
+    match decision.kind {
+        .Noul => {
+            if !capabilities.noul {
+                return .Err(.UnsupportedPrimitive { primitive: .Noul })
+            }
+        },
+        .Choice => {
+            if !capabilities.choice {
+                return .Err(.UnsupportedPrimitive { primitive: .Choice })
+            }
+            if decision.options.len() > capabilities.max_choice_options {
+                return .Err(.ChoiceLimitExceeded { maximum: capabilities.max_choice_options })
+            }
+        },
+        .Score => {
+            if !capabilities.score {
+                return .Err(.UnsupportedPrimitive { primitive: .Score })
+            }
+            if decision.levels.len() > capabilities.max_score_levels {
+                return .Err(.ScoreLimitExceeded { maximum: capabilities.max_score_levels })
+            }
+        },
+    }
+    .Ok(())
+}
+
+fn response_matches(kind: PrimitiveKind, judgment: Judgment) -> bool {
+    match judgment {
+        .Noul(_) => kind == .Noul,
+        .Choice(_) => kind == .Choice,
+        .Score(_) => kind == .Score,
+    }
+}
+
+pub fn execute_fake(move provider: FakeProvider, decision: DecisionContract) -> FakeExecution {
+    match check_capabilities(provider.capabilities, decision) {
+        .Err(error) => return FakeExecution { call_count: provider.calls, result: .Err(error) },
+        .Ok(()) => (),
+    }
+    let call_count = provider.calls + 1
+    let result: Result<Judgment, ExecutionError> = match move provider.response {
+        .Failure => .Err(.FakeFailure),
+        .Judgment(judgment) => {
+            if response_matches(decision.kind, judgment) {
+                .Ok(judgment)
+            } else {
+                .Err(.ResponseKindMismatch)
+            }
+        },
+    }
+    FakeExecution { call_count, result }
+}
+
+test "fake execution makes one call and never retries a provider failure" {
+    let text = "[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    let .Ok(noul) = NoulResult.new(0.8) else {
+        assert false
+        return
+    }
+    let response = FakeResponse.Judgment(.Noul(noul))
+    let provider = FakeProvider.new(capabilities, move response)
+    let execution = execute_fake(move provider, decision)
+    assert execution.call_count == 1
+    assert execution.result.is_ok()
+
+    let failure = FakeResponse.Failure
+    let failing_provider = FakeProvider.new(capabilities, move failure)
+    let failed = execute_fake(move failing_provider, decision)
+    assert failed.call_count == 1
+    assert failed.result.is_err()
+}
+
+test "fake capability rejection happens before any call" {
+    let text = "[decision.route]\ntype = 'choice'\nquestion = 'Route'\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: false,
+        score: false,
+        max_choice_options: 1,
+        max_score_levels: 0,
+    }
+    let response = FakeResponse.Failure
+    let provider = FakeProvider.new(capabilities, move response)
+    let execution = execute_fake(move provider, decision)
+    assert execution.call_count == 0
+    assert execution.result.is_err()
+}
+
+test "offline compilation does not call a fake provider" {
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    let response = FakeResponse.Failure
+    let provider = FakeProvider.new(capabilities, move response)
+    assert fake_call_count(provider) == 0
+    assert compile_contract("[decision.answer]\ntype = 'noul'\n").is_ok()
+    assert fake_call_count(provider) == 0
+}
+
+test "fake provider response kind mismatch is one failed call" {
+    let text = "[decision.route]\ntype = 'choice'\nquestion = 'Route'\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    let .Ok(noul) = NoulResult.new(0.8) else {
+        assert false
+        return
+    }
+    let response = FakeResponse.Judgment(.Noul(noul))
+    let provider = FakeProvider.new(capabilities, move response)
+    let execution = execute_fake(move provider, decision)
+    assert execution.call_count == 1
+    assert execution.result.is_err()
+}
+
+test "fake execution supports Choice and Score responses" {
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        max_choice_options: 2,
+        max_score_levels: 2,
+    }
+    let choice_text = "[decision.route]\ntype = 'choice'\nquestion = 'Route'\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n"
+    let .Ok(choice_contract) = compile_contract(choice_text) else {
+        assert false
+        return
+    }
+    let .Some(choice_decision) = choice_contract.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let choice_probabilities: Vec<ChoiceProbability> = []
+    choice_probabilities.push(ChoiceProbability { label: "billing", value: 0.5 })
+    choice_probabilities.push(ChoiceProbability { label: "engineering", value: 0.5 })
+    let .Ok(choice) = ChoiceResult.new("billing", 0.8, move choice_probabilities, ["billing", "engineering"]) else {
+        assert false
+        return
+    }
+    let choice_response = FakeResponse.Judgment(.Choice(choice))
+    let choice_provider = FakeProvider.new(capabilities, move choice_response)
+    let choice_execution = execute_fake(move choice_provider, choice_decision)
+    assert choice_execution.call_count == 1
+    assert choice_execution.result.is_ok()
+
+    let score_text = "[decision.rate]\ntype = 'score'\nquestion = 'Rate'\nlevels = ['low', 'high']\n"
+    let .Ok(score_contract) = compile_contract(score_text) else {
+        assert false
+        return
+    }
+    let .Some(score_decision) = score_contract.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let legend: Vec<ScoreLevel> = []
+    legend.push(ScoreLevel { index: 0, value: std.json.Value.Str { value: "low" } })
+    legend.push(ScoreLevel { index: 1, value: std.json.Value.Str { value: "high" } })
+    let score_probabilities: Vec<ScoreProbability> = []
+    score_probabilities.push(ScoreProbability { index: 0, value: 0.5 })
+    score_probabilities.push(ScoreProbability { index: 1, value: 0.5 })
+    let .Ok(score) = ScoreResult.new(0.5, 0.8, move score_probabilities, move legend) else {
+        assert false
+        return
+    }
+    let score_response = FakeResponse.Judgment(.Score(score))
+    let score_provider = FakeProvider.new(capabilities, move score_response)
+    let score_execution = execute_fake(move score_provider, score_decision)
+    assert score_execution.call_count == 1
+    assert score_execution.result.is_ok()
+}
+
+test "fake rejects Choice and Score capability limits before calls" {
+    let choice_text = "[decision.route]\ntype = 'choice'\nquestion = 'Route'\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n"
+    let .Ok(choice_contract) = compile_contract(choice_text) else {
+        assert false
+        return
+    }
+    let .Some(choice_decision) = choice_contract.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let choice_capabilities = ProviderCapabilities {
+        noul: false,
+        choice: true,
+        score: false,
+        max_choice_options: 1,
+        max_score_levels: 0,
+    }
+    let choice_response = FakeResponse.Failure
+    let choice_provider = FakeProvider.new(choice_capabilities, move choice_response)
+    let choice_execution = execute_fake(move choice_provider, choice_decision)
+    assert choice_execution.call_count == 0
+    assert choice_execution.result.is_err()
+
+    let score_text = "[decision.rate]\ntype = 'score'\nquestion = 'Rate'\nlevels = ['low', 'middle', 'high']\n"
+    let .Ok(score_contract) = compile_contract(score_text) else {
+        assert false
+        return
+    }
+    let .Some(score_decision) = score_contract.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let score_capabilities = ProviderCapabilities {
+        noul: false,
+        choice: false,
+        score: true,
+        max_choice_options: 0,
+        max_score_levels: 2,
+    }
+    let score_response = FakeResponse.Failure
+    let score_provider = FakeProvider.new(score_capabilities, move score_response)
+    let score_execution = execute_fake(move score_provider, score_decision)
+    assert score_execution.call_count == 0
+    assert score_execution.result.is_err()
+}

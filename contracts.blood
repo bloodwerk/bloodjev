@@ -1,0 +1,881 @@
+namespace bloodjev
+
+const PYTHON_SCIENTIFIC_THRESHOLD: f64 = 0.0001
+
+@derive(Copy, Eq, Show)
+pub enum PrimitiveKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    TypeSafe,
+    SystemOne,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyKind {
+    Confidence,
+    ProbabilityAtLeast,
+    ProbabilityAtMost,
+}
+
+pub enum ContractError {
+    MalformedToml { line: u64, column: u64 },
+    MissingField { field: str },
+    UnknownField { field: str },
+    InvalidField { field: str },
+    InvalidContent { field: str },
+    UnsupportedSchema { schema: i64 },
+    UnsupportedFeature { feature: str },
+    FingerprintEncoding,
+}
+
+pub enum Content {
+    Null,
+    Bool { value: bool },
+    Integer { value: i64 },
+    Float { value: f64 },
+    String { value: str },
+    Array { items: Vec<Content> },
+    Object { fields: Vec<ContentField> },
+}
+
+pub struct ContentField {
+    pub key: str
+    pub value: Content
+}
+
+pub struct ChoiceOption {
+    pub label: str
+    pub description: Content
+}
+
+pub struct ProviderContract {
+    pub name: str
+    pub kind: ProviderKind
+    pub base_url: Option<str>
+    pub credential_env: Option<str>
+    pub model: Option<str>
+}
+
+pub struct PolicyContract {
+    pub name: str
+    pub kind: PolicyKind
+    pub threshold: f64
+}
+
+pub struct DecisionContract {
+    pub name: str
+    pub kind: PrimitiveKind
+    pub question: Content
+    pub true_value: Option<Content>
+    pub false_value: Option<Content>
+    pub options: Vec<ChoiceOption>
+    pub levels: Vec<Content>
+    pub model: Option<str>
+    pub provider: Option<str>
+    pub policy: Option<str>
+}
+
+pub struct Contract {
+    pub schema: u64
+    pub default_provider: Option<str>
+    pub providers: Vec<ProviderContract>
+    pub policies: Vec<PolicyContract>
+    pub decisions: Vec<DecisionContract>
+}
+
+pub struct DecisionFingerprint {
+    pub name: str
+    pub fingerprint: str
+}
+
+pub struct CompiledContract {
+    pub contract: Contract
+    pub fingerprints: Vec<DecisionFingerprint>
+}
+
+fn check_fields(table: toml.Value, allowed: [str], prefix: str) -> Result<(), ContractError> {
+    let .Table { entries } = table else {
+        return .Err(.InvalidField { field: prefix.clone() })
+    }
+    for entry in entries {
+        let found = false
+        for key in allowed {
+            if key == entry.key {
+                found = true
+            }
+        }
+        if !found {
+            return .Err(.UnknownField { field: "${prefix}.${entry.key}" })
+        }
+    }
+    .Ok(())
+}
+
+fn required_string(table: toml.Value, key: str, field: str) -> Result<str, ContractError> {
+    let .Some(value) = table.get(key) else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Str { v } = value else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    if v.trim().is_empty() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(v.clone())
+}
+
+fn optional_string(table: toml.Value, key: str, field: str) -> Result<Option<str>, ContractError> {
+    let .Some(value) = table.get(key) else {
+        return .Ok(.None)
+    }
+    let .Str { v } = value else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    if v.trim().is_empty() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(.Some(v.clone()))
+}
+
+fn optional_content(table: toml.Value, key: str, field: str) -> Result<Option<Content>, ContractError> {
+    let .Some(value) = table.get(key) else {
+        return .Ok(.None)
+    }
+    .Ok(.Some(content_from_toml(move value, field.clone(), true)?))
+}
+
+fn content_from_toml(move value: toml.Value, move field: str, root_content: bool) -> Result<Content, ContractError> {
+    match value {
+        .Str { v } => {
+            if root_content && v.trim().is_empty() {
+                return .Err(.InvalidContent { field })
+            }
+            .Ok(.String { value: v })
+        },
+        .Int { v } => {
+            if root_content {
+                return .Err(.InvalidContent { field })
+            }
+            .Ok(.Integer { value: v })
+        },
+        .Float { v } => {
+            if !std.f64.is_finite(v) || root_content {
+                return .Err(.InvalidContent { field })
+            }
+            .Ok(.Float { value: v })
+        },
+        .Bool { v } => {
+            if root_content {
+                return .Err(.InvalidContent { field })
+            }
+            .Ok(.Bool { value: v })
+        },
+        .Array { items } => {
+            let converted: Vec<Content> = []
+            for item in items {
+                let item_copy = item.clone()
+                converted.push(content_from_toml(move item_copy, field.clone(), false)?)
+            }
+            .Ok(.Array { items: converted })
+        },
+        .Table { entries } => {
+            let sorted_entries = entries.clone()
+            std.sort.sort_by_key(mut sorted_entries, |entry| -> str { entry.key.clone() })
+            let fields: Vec<ContentField> = []
+            for entry in sorted_entries {
+                let nested_field = "${field}.${entry.key}"
+                let entry_value = entry.value.clone()
+                fields.push(ContentField {
+                    key: entry.key.clone(),
+                    value: content_from_toml(move entry_value, nested_field, false)?,
+                })
+            }
+            .Ok(.Object { fields })
+        },
+        .DateTime { .. } => .Err(.InvalidContent { field }),
+    }
+}
+
+fn parse_schema(root: toml.Value) -> Result<(u64, Option<str>), ContractError> {
+    let .Some(metadata) = root.get("pyjev") else {
+        return .Ok((1, .None))
+    }
+    let schema: u64 = match metadata.get("schema") {
+        .None => 1,
+        .Some(toml.Value.Int { v: 1 }) => 1,
+        .Some(toml.Value.Int { v: 2 }) => 2,
+        .Some(toml.Value.Int { v }) => return .Err(.UnsupportedSchema { schema: v }),
+        .Some(_) => return .Err(.InvalidField { field: "pyjev.schema" }),
+    }
+    if schema == 1 {
+        check_fields(metadata, ["schema"], "pyjev")?
+        return .Ok((1, .None))
+    }
+    check_fields(metadata, ["schema", "default_provider"], "pyjev")?
+    let default_provider: str = match optional_string(metadata, "default_provider", "pyjev.default_provider")? {
+        .Some(value) => value,
+        .None => "typesafe",
+    }
+    .Ok((schema, .Some(default_provider)))
+}
+
+fn parse_policy_threshold(table: toml.Value, key: str, field: str) -> Result<f64, ContractError> {
+    let .Some(value) = table.get(key) else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let number = match value {
+        .Int { v } => v.to_f64(),
+        .Float { v } => v,
+        _ => return .Err(.InvalidField { field: field.clone() }),
+    }
+    if !std.f64.is_finite(number) || number < 0.0 || number > 1.0 {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(number)
+}
+
+fn parse_provider(name: str, table: toml.Value) -> Result<ProviderContract, ContractError> {
+    if name.trim().is_empty() {
+        return .Err(.InvalidField { field: "provider.name" })
+    }
+    let prefix = "provider.${name}"
+    check_fields(table, ["type", "base_url", "api_key_env", "model"], prefix)?
+    let kind: ProviderKind = match required_string(table, "type", "${prefix}.type")? {
+        "typesafe" => .TypeSafe,
+        "system-one" => .SystemOne,
+        _ => return .Err(.InvalidField { field: "${prefix}.type" }),
+    }
+    let base_url = optional_string(table, "base_url", "${prefix}.base_url")?
+    if kind is .SystemOne && base_url.is_none() {
+        return .Err(.MissingField { field: "${prefix}.base_url" })
+    }
+    .Ok(ProviderContract {
+        name: name.clone(),
+        kind,
+        base_url,
+        credential_env: optional_string(table, "api_key_env", "${prefix}.api_key_env")?,
+        model: optional_string(table, "model", "${prefix}.model")?,
+    })
+}
+
+fn parse_providers(root: toml.Value, schema: u64) -> Result<Vec<ProviderContract>, ContractError> {
+    let providers: Vec<ProviderContract> = []
+    if schema == 1 {
+        return .Ok(providers)
+    }
+    let .Some(table) = root.get("provider") else {
+        return .Ok(providers)
+    }
+    let .Table { entries } = table else {
+        return .Err(.InvalidField { field: "provider" })
+    }
+    for entry in entries {
+        providers.push(parse_provider(entry.key, entry.value)?)
+    }
+    .Ok(providers)
+}
+
+fn parse_policy(name: str, table: toml.Value) -> Result<PolicyContract, ContractError> {
+    if name.trim().is_empty() {
+        return .Err(.InvalidField { field: "policy.name" })
+    }
+    let prefix = "policy.${name}"
+    let kind_name = required_string(table, "type", "${prefix}.type")?
+    if kind_name == "confidence" {
+        check_fields(table, ["type", "minimum"], prefix)?
+        return .Ok(PolicyContract {
+            name: name.clone(),
+            kind: .Confidence,
+            threshold: parse_policy_threshold(table, "minimum", "${prefix}.minimum")?,
+        })
+    }
+    if kind_name == "probability" {
+        check_fields(table, ["type", "at_least", "at_most"], prefix)?
+        let at_least = table.get("at_least")
+        let at_most = table.get("at_most")
+        if at_least.is_some() == at_most.is_some() {
+            return .Err(.InvalidField { field: "${prefix}.type" })
+        }
+        if at_least.is_some() {
+            return .Ok(PolicyContract {
+                name: name.clone(),
+                kind: .ProbabilityAtLeast,
+                threshold: parse_policy_threshold(table, "at_least", "${prefix}.at_least")?,
+            })
+        }
+        return .Ok(PolicyContract {
+            name: name.clone(),
+            kind: .ProbabilityAtMost,
+            threshold: parse_policy_threshold(table, "at_most", "${prefix}.at_most")?,
+        })
+    }
+    .Err(.InvalidField { field: "${prefix}.type" })
+}
+
+fn parse_policies(root: toml.Value, schema: u64) -> Result<Vec<PolicyContract>, ContractError> {
+    let policies: Vec<PolicyContract> = []
+    if schema == 1 {
+        return .Ok(policies)
+    }
+    let .Some(table) = root.get("policy") else {
+        return .Ok(policies)
+    }
+    let .Table { entries } = table else {
+        return .Err(.InvalidField { field: "policy" })
+    }
+    for entry in entries {
+        policies.push(parse_policy(entry.key, entry.value)?)
+    }
+    .Ok(policies)
+}
+
+fn has_provider(name: str, providers: Vec<ProviderContract>) -> bool {
+    if name == "typesafe" || name == "liquid" {
+        return true
+    }
+    for provider in providers {
+        if provider.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn has_policy(name: str, policies: Vec<PolicyContract>) -> bool {
+    for policy in policies {
+        if policy.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_choice_options(table: toml.Value, field: str) -> Result<Vec<ChoiceOption>, ContractError> {
+    let .Some(raw_options) = table.get("options") else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Table { entries } = raw_options else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    let sorted_entries = entries.clone()
+    if entries.len() < 2 || entries.len() > 255 {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    std.sort.sort_by_key(mut sorted_entries, |entry| -> str { entry.key.clone() })
+    let options: Vec<ChoiceOption> = []
+    for entry in sorted_entries {
+        if entry.key.trim().is_empty() {
+            return .Err(.InvalidContent { field: field.clone() })
+        }
+        let option_field = "${field}.${entry.key}"
+        let description = entry.value.clone()
+        options.push(ChoiceOption {
+            label: entry.key.clone(),
+            description: content_from_toml(move description, option_field, true)?,
+        })
+    }
+    .Ok(options)
+}
+
+fn parse_score_levels(table: toml.Value, field: str) -> Result<Vec<Content>, ContractError> {
+    let .Some(raw_levels) = table.get("levels") else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Array { items } = raw_levels else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    if items.len() < 2 || items.len() > 10 {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    let levels: Vec<Content> = []
+    let index: u64 = 0
+    for item in items {
+        let item_copy = item.clone()
+        levels.push(content_from_toml(move item_copy, "${field}[${index}]", true)?)
+        index += 1
+    }
+    .Ok(levels)
+}
+
+fn parse_decision(
+    name: str,
+    table: toml.Value,
+    schema: u64,
+    providers: Vec<ProviderContract>,
+    policies: Vec<PolicyContract>,
+) -> Result<DecisionContract, ContractError> {
+    if name.trim().is_empty() {
+        return .Err(.InvalidField { field: "decision.name" })
+    }
+    let prefix = "decision.${name}"
+    let type_name = required_string(table, "type", "${prefix}.type")?
+    let kind: PrimitiveKind = match type_name {
+        "noul" => .Noul,
+        "choice" => .Choice,
+        "score" => .Score,
+        "box" => return .Err(.UnsupportedFeature { feature: "Box primitive" }),
+        "bundle" => return .Err(.UnsupportedFeature { feature: "Bundle contract" }),
+        _ => return .Err(.InvalidField { field: "${prefix}.type" }),
+    }
+    if schema == 2 && (table.get("state_schema").is_some() || table.get("state_include").is_some()) {
+        return .Err(.UnsupportedFeature { feature: "state_schema and state_include" })
+    }
+    if schema == 1 {
+        match kind {
+            .Noul => check_fields(table, ["type", "question", "true", "false", "model"], prefix)?,
+            .Choice => check_fields(table, ["type", "question", "options", "model"], prefix)?,
+            .Score => check_fields(table, ["type", "question", "levels", "model"], prefix)?,
+        }
+    } else {
+        match kind {
+            .Noul => check_fields(table, ["type", "question", "true", "false", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
+            .Choice => check_fields(table, ["type", "question", "options", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
+            .Score => check_fields(table, ["type", "question", "levels", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
+        }
+    }
+    let model = optional_string(table, "model", "${prefix}.model")?
+    let provider: Option<str> = if schema == 2 {
+        optional_string(table, "provider", "${prefix}.provider")?
+    } else {
+        .None
+    }
+    if provider is .Some(provider_name) {
+        if !has_provider(provider_name, providers) {
+            return .Err(.InvalidField { field: "${prefix}.provider" })
+        }
+    }
+    let policy: Option<str> = if schema == 2 {
+        optional_string(table, "policy", "${prefix}.policy")?
+    } else {
+        .None
+    }
+    if policy is .Some(policy_name) {
+        if !has_policy(policy_name, policies) {
+            return .Err(.InvalidField { field: "${prefix}.policy" })
+        }
+    }
+    let question: Content = match optional_content(table, "question", "${prefix}.question")? {
+        .Some(content) => content,
+        .None => .Null,
+    }
+    let true_value: Option<Content> = if kind is .Noul {
+        optional_content(table, "true", "${prefix}.true")?
+    } else {
+        .None
+    }
+    let false_value: Option<Content> = if kind is .Noul {
+        optional_content(table, "false", "${prefix}.false")?
+    } else {
+        .None
+    }
+    let options: Vec<ChoiceOption> = if kind is .Choice {
+        parse_choice_options(table, "${prefix}.options")?
+    } else {
+        []
+    }
+    let levels: Vec<Content> = if kind is .Score {
+        parse_score_levels(table, "${prefix}.levels")?
+    } else {
+        []
+    }
+    .Ok(DecisionContract {
+        name: name.clone(),
+        kind,
+        question,
+        true_value,
+        false_value,
+        options,
+        levels,
+        model,
+        provider,
+        policy,
+    })
+}
+
+pub fn parse_contract(text: str) -> Result<Contract, ContractError> {
+    let root = toml.parse(text) catch { error =>
+        return .Err(.MalformedToml { line: error.line, column: error.col })
+    }
+    let (schema, default_provider) = parse_schema(root)?
+    if schema == 1 {
+        check_fields(root, ["pyjev", "decision"], "configuration")?
+    } else {
+        check_fields(root, ["pyjev", "decision", "provider", "policy"], "configuration")?
+    }
+    let providers = parse_providers(root, schema)?
+    let policies = parse_policies(root, schema)?
+    if default_provider is .Some(provider_name) {
+        if !has_provider(provider_name, providers) {
+            return .Err(.InvalidField { field: "pyjev.default_provider" })
+        }
+    }
+    let .Some(raw_decisions) = root.get("decision") else {
+        return .Err(.MissingField { field: "decision" })
+    }
+    let .Table { entries } = raw_decisions else {
+        return .Err(.InvalidField { field: "decision" })
+    }
+    let decisions: Vec<DecisionContract> = []
+    for entry in entries {
+        decisions.push(parse_decision(entry.key, entry.value, schema, providers, policies)?)
+    }
+    .Ok(Contract { schema, default_provider, providers, policies, decisions })
+}
+
+fn python_float_text(value: f64) -> str {
+    let raw = std.json.Value.from_f64(value).encode()
+    if raw.contains("e") {
+        let exponent_at = raw.find("e") ?? raw.len()
+        let exponent = raw[exponent_at + 1..]
+        if exponent.len() == 2 {
+            return "${raw[..exponent_at]}e${exponent[..1]}0${exponent[1..]}"
+        }
+        return raw
+    }
+    if value != 0.0 && std.f64.abs(value) < PYTHON_SCIENTIFIC_THRESHOLD {
+        let negative = raw.starts_with("-")
+        let unsigned = if negative { raw[1..].clone() } else { raw.clone() }
+        let digits = unsigned[2..]
+        let leading_zeros = 0
+        while leading_zeros < digits.len() && digits[leading_zeros..leading_zeros + 1] == "0" {
+            leading_zeros += 1
+        }
+        let significant = digits[leading_zeros..]
+        let mantissa = if significant.len() == 1 {
+            significant
+        } else {
+            "${significant[..1]}.${significant[1..]}"
+        }
+        let exponent = leading_zeros + 1
+        let exponent_digits = if exponent < 10 { "0${exponent}" } else { "${exponent}" }
+        let sign = if negative { "-" } else { "" }
+        return "${sign}${mantissa}e-${exponent_digits}"
+    }
+    raw
+}
+
+fn write_content(mut writer: std.json.Writer, content: Content) fails { std.json.Bad } {
+    match content {
+        .Null => writer.null(),
+        .Bool { value } => writer.bool(value),
+        .Integer { value } => writer.i64(value),
+        .Float { value } => writer.raw(python_float_text(value))?,
+        .String { value } => writer.str(value),
+        .Array { items } => {
+            writer.begin_array()
+            for item in items {
+                write_content(mut writer, item)?
+            }
+            writer.end_array()
+        },
+        .Object { fields } => {
+            writer.begin_object()
+            for field in fields {
+                writer.key(field.key)
+                write_content(mut writer, field.value)?
+            }
+            writer.end_object()
+        },
+    }
+}
+
+fn write_decision(mut writer: std.json.Writer, decision: DecisionContract) fails { std.json.Bad } {
+    writer.begin_object()
+    match decision.kind {
+        .Noul => {
+            if decision.false_value is .Some(value) {
+                writer.key("false")
+                write_content(mut writer, value)?
+            }
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            if decision.true_value is .Some(value) {
+                writer.key("true")
+                write_content(mut writer, value)?
+            }
+            writer.key("type")
+            writer.str("noul")
+        },
+        .Choice => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("options")
+            writer.begin_object()
+            for option in decision.options {
+                writer.key(option.label)
+                write_content(mut writer, option.description)?
+            }
+            writer.end_object()
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("choice")
+        },
+        .Score => {
+            writer.key("levels")
+            writer.begin_array()
+            for level in decision.levels {
+                write_content(mut writer, level)?
+            }
+            writer.end_array()
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("score")
+        },
+    }
+    writer.end_object()
+}
+
+pub fn decision_fingerprint(decision: DecisionContract, schema: u64) -> Result<str, ContractError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    write_decision(mut writer, decision) catch {
+        _ => return .Err(.FingerprintEncoding),
+    }
+    writer.key("schema")
+    writer.u64(schema)
+    writer.end_object()
+    let canonical = writer.finish()
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical))))
+}
+
+pub fn compile_contract(text: str) -> Result<CompiledContract, ContractError> {
+    let contract = parse_contract(text)?
+    let fingerprints: Vec<DecisionFingerprint> = []
+    for decision in contract.decisions {
+        fingerprints.push(DecisionFingerprint {
+            name: decision.name.clone(),
+            fingerprint: decision_fingerprint(decision, contract.schema)?,
+        })
+    }
+    std.sort.sort_by_key(mut contract.providers, |provider| -> str { provider.name.clone() })
+    std.sort.sort_by_key(mut contract.policies, |policy| -> str { policy.name.clone() })
+    std.sort.sort_by_key(mut contract.decisions, |decision| -> str { decision.name.clone() })
+    std.sort.sort_by_key(mut fingerprints, |fingerprint| -> str { fingerprint.name.clone() })
+    .Ok(CompiledContract { contract, fingerprints })
+}
+
+// Golden fingerprint from PyJev v0.2.1 tests/test_v020_compatibility.py.
+test "schema one matches the upstream historical fingerprint" {
+    let text = "[pyjev]\nschema = 1\n\n[decision.refund]\ntype = 'noul'\nquestion = 'Does the customer request a refund?'\ntrue = 'refund'\nfalse = 'no refund'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    assert compiled.contract.schema == 1
+    assert compiled.fingerprints.len() == 1
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == "ddaadcb3a1a09005b371c253d664bdb99e4b6a4a989009d77af438e2e65a7626"
+}
+
+test "schema two fingerprints match an upstream-compatible fixture" {
+    let text = "[pyjev]\nschema = 2\ndefault_provider = 'typesafe'\n\n[decision.route]\ntype = 'choice'\nquestion = 'Route this ticket'\nmodel = 'decision-model'\n\n[decision.route.options]\nengineering = 'Technical'\nbilling = 'Payments'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    assert compiled.contract.schema == 2
+    assert compiled.contract.default_provider == .Some("typesafe")
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == "8d612f8ea516aef2237a6a514ee9de45bc9c8dfebfc0e31a015e7c7b8e57220f"
+}
+
+test "canonical fingerprint sorts object keys and preserves array order and Unicode" {
+    let first = "[decision.x]\ntype = 'noul'\nquestion = { z = -0.0, a = 1e-5, unicode = 'é', fields = ['a', 'b'] }\n"
+    let reordered = "[decision.x]\nquestion = { fields = ['a', 'b'], unicode = 'é', a = 1e-5, z = -0.0 }\ntype = 'noul'\n"
+    let array_changed = "[decision.x]\ntype = 'noul'\nquestion = { z = -0.0, a = 1e-5, unicode = 'é', fields = ['b', 'a'] }\n"
+    let .Ok(first_compiled) = compile_contract(first) else {
+        assert false
+        return
+    }
+    let .Ok(reordered_compiled) = compile_contract(reordered) else {
+        assert false
+        return
+    }
+    let .Ok(changed_compiled) = compile_contract(array_changed) else {
+        assert false
+        return
+    }
+    let .Some(first_fingerprint) = first_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(reordered_fingerprint) = reordered_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(changed_fingerprint) = changed_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_fingerprint.fingerprint == "da7e13137a883665fd16ce54ce2815a0809a417341e786e74f1267226c3c1787"
+    assert first_fingerprint.fingerprint == reordered_fingerprint.fingerprint
+    assert first_fingerprint.fingerprint != changed_fingerprint.fingerprint
+}
+
+test "schema defaults and invalid TOML and schema versions" {
+    let .Ok(defaulted) = parse_contract("[decision.one]\ntype = 'noul'\n") else {
+        assert false
+        return
+    }
+    assert defaulted.schema == 1
+    assert parse_contract("[decision.one\ntype = 'noul'\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 3\n\n[decision.one]\ntype = 'noul'\n").is_err()
+    assert parse_contract("[pyjev]\nschema = true\n\n[decision.one]\ntype = 'noul'\n").is_err()
+}
+
+test "contract validation rejects unknown fields, unsupported state, and primitives" {
+    assert parse_contract("[decision.one]\ntype = 'noul'\nquestion = 'One'\nunknown = true\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.one]\ntype = 'noul'\nquestion = 'One'\nstate_schema = true\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'box'\nquestion = 'Find it'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\nquestions = {}\n").is_err()
+}
+
+test "choice and score contracts validate content and cardinality" {
+    assert parse_contract("[decision.one]\ntype = 'choice'\nquestion = 'Route'\n[decision.one.options]\nbilling = 'Payments'\nengineering = 'Technical'\n").is_ok()
+    assert parse_contract("[decision.one]\ntype = 'choice'\nquestion = 'Route'\n[decision.one.options]\nbilling = 'Payments'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'choice'\nquestion = 'Route'\n[decision.one.options]\nbilling = 1\nengineering = 'Technical'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'score'\nquestion = 'Rate'\nlevels = ['low', { label = 'high' }]\n").is_ok()
+    assert parse_contract("[decision.one]\ntype = 'score'\nquestion = 'Rate'\nlevels = [1, 2]\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'score'\nquestion = 'Rate'\nlevels = ['only']\n").is_err()
+}
+
+test "schema two validates provider and policy references without runtime lookup" {
+    let text = "[pyjev]\nschema = 2\ndefault_provider = 'staging'\n\n[provider.staging]\ntype = 'system-one'\nbase_url = 'https://staging.example/decisions'\napi_key_env = 'STAGING_KEY'\n\n[decision.route]\ntype = 'choice'\nquestion = 'Route'\nprovider = 'staging'\npolicy = 'production'\n\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n\n[policy.production]\ntype = 'confidence'\nminimum = 0.8\n"
+    let .Ok(contract) = parse_contract(text) else {
+        assert false
+        return
+    }
+    assert contract.providers.len() == 1
+    assert contract.policies.len() == 1
+    assert contract.decisions.len() == 1
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.one]\ntype = 'noul'\nquestion = 'One'\nprovider = 'missing'\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.one]\ntype = 'noul'\nquestion = 'One'\n[policy.bad]\ntype = 'probability'\nat_least = 0.8\nat_most = 0.2\n").is_err()
+}
+
+test "contract content rejects dates and non-finite values" {
+    assert parse_contract("[decision.one]\ntype = 'noul'\nquestion = { due = 2026-05-15 }\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'noul'\nquestion = { threshold = nan }\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'noul'\nquestion = true\n").is_err()
+}
+
+test "Python float exponent boundaries match canonical fingerprint bytes" {
+    let text = "[decision.x]\ntype = 'noul'\nquestion = { small = 1e-7, threshold = 0.0001, large = 1e20, negative = -0.00001 }\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == "3666ff4633798bbe2e55d43080844ab3fd32e57b5a8b1fae91a89c6896be3a54"
+}
+
+test "signed integer boundaries are accepted and overflow is rejected" {
+    assert parse_contract("[decision.x]\ntype = 'noul'\nquestion = { min = -9223372036854775808, max = 9223372036854775807 }\n").is_ok()
+    assert parse_contract("[decision.x]\ntype = 'noul'\nquestion = { too_large = 9223372036854775808 }\n").is_err()
+}
+
+test "Score level array order changes the fingerprint" {
+    let first = "[decision.rate]\ntype = 'score'\nquestion = 'Rate'\nlevels = [{ label = 'low' }, { label = 'high' }]\n"
+    let reversed = "[decision.rate]\ntype = 'score'\nquestion = 'Rate'\nlevels = [{ label = 'high' }, { label = 'low' }]\n"
+    let .Ok(first_compiled) = compile_contract(first) else {
+        assert false
+        return
+    }
+    let .Ok(reversed_compiled) = compile_contract(reversed) else {
+        assert false
+        return
+    }
+    let .Some(first_fingerprint) = first_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(reversed_fingerprint) = reversed_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_fingerprint.fingerprint != reversed_fingerprint.fingerprint
+}
+
+test "schema two execution binding fields do not change the decision fingerprint" {
+    let plain = "[pyjev]\nschema = 2\n\n[decision.route]\ntype = 'choice'\nquestion = 'Route'\n\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n"
+    let bound = "[pyjev]\nschema = 2\ndefault_provider = 'staging'\n\n[provider.staging]\ntype = 'system-one'\nbase_url = 'https://staging.example/decisions'\n\n[decision.route]\ntype = 'choice'\nquestion = 'Route'\nprovider = 'staging'\npolicy = 'production'\n\n[decision.route.options]\nbilling = 'Payments'\nengineering = 'Technical'\n\n[policy.production]\ntype = 'confidence'\nminimum = 0.8\n"
+    let .Ok(plain_compiled) = compile_contract(plain) else {
+        assert false
+        return
+    }
+    let .Ok(bound_compiled) = compile_contract(bound) else {
+        assert false
+        return
+    }
+    let .Some(plain_fingerprint) = plain_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(bound_fingerprint) = bound_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert plain_fingerprint.fingerprint == bound_fingerprint.fingerprint
+}
+
+test "compiled decision order is canonical across TOML table order" {
+    let forward = "[decision.z]\ntype = 'noul'\nquestion = 'Z'\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\n"
+    let reversed = "[decision.a]\ntype = 'noul'\nquestion = 'A'\n\n[decision.z]\ntype = 'noul'\nquestion = 'Z'\n"
+    let .Ok(first) = compile_contract(forward) else {
+        assert false
+        return
+    }
+    let .Ok(second) = compile_contract(reversed) else {
+        assert false
+        return
+    }
+    for index in 0..2 {
+        let .Some(first_fingerprint) = first.fingerprints.get_view(index) else {
+            assert false
+            return
+        }
+        let .Some(second_fingerprint) = second.fingerprints.get_view(index) else {
+            assert false
+            return
+        }
+        assert first_fingerprint.name == second_fingerprint.name
+        assert first_fingerprint.fingerprint == second_fingerprint.fingerprint
+    }
+    let .Some(first_name) = first.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_name.name == "a"
+}
