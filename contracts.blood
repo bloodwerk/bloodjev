@@ -7,6 +7,8 @@ pub enum PrimitiveKind {
     Noul,
     Choice,
     Score,
+    Box,
+    Bundle,
 }
 
 @derive(Copy, Eq, Show)
@@ -78,6 +80,9 @@ pub struct DecisionContract {
     pub model: Option<str>
     pub provider: Option<str>
     pub policy: Option<str>
+    pub children: Vec<DecisionContract>
+    pub state_schema: Option<Content>
+    pub state_include: Option<Vec<str>>
 }
 
 pub struct Contract {
@@ -402,6 +407,67 @@ fn parse_score_levels(table: toml.Value, field: str) -> Result<Vec<Content>, Con
     .Ok(levels)
 }
 
+fn parse_child(prefix: str, name: str, table: toml.Value) -> Result<DecisionContract, ContractError> {
+    if name.trim().is_empty() {
+        return .Err(.InvalidField { field: "${prefix}.name" })
+    }
+    let type_name = required_string(table, "type", "${prefix}.type")?
+    let kind: PrimitiveKind = match type_name {
+        "noul" => .Noul,
+        "choice" => .Choice,
+        "score" => .Score,
+        "box" => .Box,
+        "bundle" => return .Err(.UnsupportedFeature { feature: "nested bundle" }),
+        _ => return .Err(.InvalidField { field: "${prefix}.type" }),
+    }
+    match kind {
+        .Noul => check_fields(table, ["type", "question", "true", "false"], prefix)?,
+        .Choice => check_fields(table, ["type", "question", "options"], prefix)?,
+        .Score => check_fields(table, ["type", "question", "levels"], prefix)?,
+        .Box => check_fields(table, ["type", "question"], prefix)?,
+        .Bundle => return .Err(.UnsupportedFeature { feature: "nested bundle" }),
+    }
+    let question: Content = match optional_content(table, "question", "${prefix}.question")? {
+        .Some(content) => content,
+        .None => .Null,
+    }
+    let true_value: Option<Content> = if kind is .Noul {
+        optional_content(table, "true", "${prefix}.true")?
+    } else {
+        .None
+    }
+    let false_value: Option<Content> = if kind is .Noul {
+        optional_content(table, "false", "${prefix}.false")?
+    } else {
+        .None
+    }
+    let options: Vec<ChoiceOption> = if kind is .Choice {
+        parse_choice_options(table, "${prefix}.options")?
+    } else {
+        []
+    }
+    let levels: Vec<Content> = if kind is .Score {
+        parse_score_levels(table, "${prefix}.levels")?
+    } else {
+        []
+    }
+    .Ok(DecisionContract {
+        name: name.clone(),
+        kind,
+        question,
+        true_value,
+        false_value,
+        options,
+        levels,
+        model: .None,
+        provider: .None,
+        state_schema: .None,
+        state_include: .None,
+        policy: .None,
+        children: [],
+    })
+}
+
 fn parse_decision(
     name: str,
     table: toml.Value,
@@ -418,24 +484,25 @@ fn parse_decision(
         "noul" => .Noul,
         "choice" => .Choice,
         "score" => .Score,
-        "box" => return .Err(.UnsupportedFeature { feature: "Box primitive" }),
-        "bundle" => return .Err(.UnsupportedFeature { feature: "Bundle contract" }),
+        "box" => .Box,
+        "bundle" => .Bundle,
         _ => return .Err(.InvalidField { field: "${prefix}.type" }),
-    }
-    if schema == 2 && (table.get("state_schema").is_some() || table.get("state_include").is_some()) {
-        return .Err(.UnsupportedFeature { feature: "state_schema and state_include" })
     }
     if schema == 1 {
         match kind {
             .Noul => check_fields(table, ["type", "question", "true", "false", "model"], prefix)?,
             .Choice => check_fields(table, ["type", "question", "options", "model"], prefix)?,
             .Score => check_fields(table, ["type", "question", "levels", "model"], prefix)?,
+            .Box => check_fields(table, ["type", "question", "model"], prefix)?,
+            .Bundle => check_fields(table, ["type", "questions", "model"], prefix)?,
         }
     } else {
         match kind {
             .Noul => check_fields(table, ["type", "question", "true", "false", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
             .Choice => check_fields(table, ["type", "question", "options", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
             .Score => check_fields(table, ["type", "question", "levels", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
+            .Box => check_fields(table, ["type", "question", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
+            .Bundle => check_fields(table, ["type", "questions", "model", "provider", "policy", "state_schema", "state_include"], prefix)?,
         }
     }
     let model = optional_string(table, "model", "${prefix}.model")?
@@ -483,6 +550,82 @@ fn parse_decision(
     } else {
         []
     }
+    let children: Vec<DecisionContract> = []
+    if kind is .Bundle {
+        let .Some(raw_questions) = table.get("questions") else {
+            return .Err(.MissingField { field: "${prefix}.questions" })
+        }
+        let .Table { entries } = raw_questions else {
+            return .Err(.InvalidField { field: "${prefix}.questions" })
+        }
+        if entries.len() < 1 || entries.len() > 255 {
+            return .Err(.InvalidField { field: "${prefix}.questions" })
+        }
+        for entry in entries {
+            children.push(parse_child("${prefix}.questions.${entry.key}", entry.key, entry.value)?)
+        }
+        std.sort.sort_by_key(mut children, |child| -> str { child.name.clone() })
+    }
+    let state_schema: Option<Content> = match table.get("state_schema") {
+        .None => .None,
+        .Some(value) => .Some(content_from_toml(value, "${prefix}.state_schema", false)?),
+    }
+    if state_schema is .Some(declared) {
+        let supported = declared is .Bool { .. } || declared is .String { .. } || declared is .Object { .. }
+        if !supported {
+            return .Err(.InvalidField { field: "${prefix}.state_schema" })
+        }
+        if declared is .String { value: schema_path } {
+            if schema_path.trim().is_empty() {
+                return .Err(.InvalidField { field: "${prefix}.state_schema" })
+            }
+        }
+        if declared is .Object { .. } {
+            let converted = content_to_value(declared) catch {
+                _ => return .Err(.InvalidField { field: "${prefix}.state_schema" }),
+            }
+            let schema_value = match converted {
+                .Ok(value) => value,
+                .Err(_) => return .Err(.InvalidField { field: "${prefix}.state_schema" }),
+            }
+            match check_state_schema(schema_value) {
+                .Ok(()) => (),
+                .Err(_) => return .Err(.InvalidField { field: "${prefix}.state_schema" }),
+            }
+        }
+    }
+    let state_include: Option<Vec<str>> = match table.get("state_include") {
+        .None => .None,
+        .Some(value) => {
+            let .Array { items } = value else {
+                return .Err(.InvalidField { field: "${prefix}.state_include" })
+            }
+            if items.len() < 1 {
+                return .Err(.InvalidField { field: "${prefix}.state_include" })
+            }
+            let paths: Vec<str> = []
+            let position: u64 = 0
+            while position < items.len() {
+                let item = items[position]
+                let .Str { v } = item else {
+                    return .Err(.InvalidField { field: "${prefix}.state_include" })
+                }
+                if v.trim().is_empty() {
+                    return .Err(.InvalidField { field: "${prefix}.state_include" })
+                }
+                if paths.contains(v.clone()) {
+                    return .Err(.InvalidField { field: "${prefix}.state_include" })
+                }
+                match parse_state_path(v) {
+                    .Ok(_) => (),
+                    .Err(_) => return .Err(.InvalidField { field: "${prefix}.state_include" }),
+                }
+                paths.push(v.clone())
+                position += 1
+            }
+            .Some(paths)
+        },
+    }
     .Ok(DecisionContract {
         name: name.clone(),
         kind,
@@ -494,6 +637,9 @@ fn parse_decision(
         model,
         provider,
         policy,
+        children,
+        state_schema,
+        state_include,
     })
 }
 
@@ -644,6 +790,35 @@ fn write_decision(mut writer: std.json.Writer, decision: DecisionContract) fails
             writer.key("type")
             writer.str("score")
         },
+        .Box => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("box")
+        },
+        .Bundle => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("questions")
+            writer.begin_object()
+            for child in decision.children {
+                writer.key(child.name)
+                write_decision(mut writer, child)?
+            }
+            writer.end_object()
+            writer.key("type")
+            writer.str("bundle")
+        },
     }
     writer.end_object()
 }
@@ -753,10 +928,10 @@ test "schema defaults and invalid TOML and schema versions" {
     assert parse_contract("[pyjev]\nschema = true\n\n[decision.one]\ntype = 'noul'\n").is_err()
 }
 
-test "contract validation rejects unknown fields, unsupported state, and primitives" {
+test "contract validation rejects unknown fields, unsupported state, and invalid shapes" {
     assert parse_contract("[decision.one]\ntype = 'noul'\nquestion = 'One'\nunknown = true\n").is_err()
-    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.one]\ntype = 'noul'\nquestion = 'One'\nstate_schema = true\n").is_err()
-    assert parse_contract("[decision.one]\ntype = 'box'\nquestion = 'Find it'\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.one]\ntype = 'noul'\nquestion = 'One'\nstate_schema = 5\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'box'\nquestion = 'Find it'\nlevels = ['a']\n").is_err()
     assert parse_contract("[decision.one]\ntype = 'bundle'\nquestions = {}\n").is_err()
 }
 
@@ -878,4 +1053,98 @@ test "compiled decision order is canonical across TOML table order" {
         return
     }
     assert first_name.name == "a"
+}
+
+test "box contracts match the upstream historical fingerprint" {
+    let text = "[decision.locate]\ntype = 'box'\nquestion = 'Find the widget'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    assert compiled.contract.schema == 1
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == "011f2eb46004e6f0ba689599cd5e26479f7a072e9d84f6133f480d903978c7b5"
+}
+
+test "bundle contracts match upstream fingerprints and keep child order canonical" {
+    let text = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\nmodel = 'jev-latest'\n\n[decision.triage.questions.tone]\ntype = 'choice'\nquestion = 'What is the tone?'\n\n[decision.triage.questions.tone.options]\nangry = 'Upset'\ncalm = 'Neutral'\n\n[decision.triage.questions.billing]\ntype = 'noul'\nquestion = 'Is this about billing?'\ntrue = 'yes'\nfalse = 'no'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == "90732e3eb7a96391e2c652905e2c3b7d7a4a6cd9784987b55c808d8cdd6498d6"
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    assert decision.children.len() == 2
+    let .Some(first_child) = decision.children.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_child.name == "billing"
+
+    let reordered = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\nmodel = 'jev-latest'\n\n[decision.triage.questions.billing]\ntype = 'noul'\nquestion = 'Is this about billing?'\ntrue = 'yes'\nfalse = 'no'\n\n[decision.triage.questions.tone]\ntype = 'choice'\nquestion = 'What is the tone?'\n\n[decision.triage.questions.tone.options]\nangry = 'Upset'\ncalm = 'Neutral'\n"
+    let .Ok(reordered_compiled) = compile_contract(reordered) else {
+        assert false
+        return
+    }
+    let .Some(reordered_fingerprint) = reordered_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == reordered_fingerprint.fingerprint
+}
+
+test "bundle validation rejects empty nested and child model overrides" {
+    assert parse_contract("[decision.one]\ntype = 'bundle'\nquestions = {}\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\n\n[decision.one.questions.a]\ntype = 'bundle'\n\n[decision.one.questions.a.questions.b]\ntype = 'noul'\nquestion = 'B'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\n\n[decision.one.questions.a]\ntype = 'noul'\nquestion = 'A'\nmodel = 'x'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\n\n[decision.one.questions.a]\ntype = 'noul'\nquestion = 'A'\npolicy = 'p'\n").is_err()
+    assert parse_contract("[decision.one]\ntype = 'bundle'\n\n[decision.one.questions.a]\ntype = 'box'\nquestion = 'Find'\n").is_ok()
+}
+
+test "state contracts parse per pyjev and do not change fingerprints" {
+    let with_state = "[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_schema = { type = 'object' }\nstate_include = ['user.name']\n"
+    let .Ok(compiled) = compile_contract(with_state) else {
+        assert false
+        return
+    }
+    let .Some(fingerprint) = compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    let plain = "[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\n"
+    let .Ok(plain_compiled) = compile_contract(plain) else {
+        assert false
+        return
+    }
+    let .Some(plain_fingerprint) = plain_compiled.fingerprints.get_view(0) else {
+        assert false
+        return
+    }
+    assert fingerprint.fingerprint == plain_fingerprint.fingerprint
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    assert decision.state_schema is .Some(_)
+    assert decision.state_include is .Some(_)
+
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_schema = 'schemas/state.json'\n").is_ok()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_schema = true\n").is_ok()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_schema = { type = 'object', pattern = 'x' }\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_include = []\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_include = ['a[1]']\n").is_ok()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_include = ['a[]']\n").is_err()
+    assert parse_contract("[pyjev]\nschema = 2\n\n[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_include = ['a', 'a']\n").is_err()
+    assert parse_contract("[decision.a]\ntype = 'noul'\nquestion = 'A'\nstate_include = ['a']\n").is_err()
 }

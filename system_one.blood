@@ -1,0 +1,1927 @@
+namespace bloodjev
+
+// Bounds recorded in docs/system-one-conformance.md. Upstream documents no exact
+// byte limits, so these local bounds are conservative and enforced before work.
+const MAX_REQUEST_BYTES: u64 = 1048576
+const MAX_RESPONSE_BYTES: u64 = 1048576
+const MAX_JSON_DEPTH: u64 = 32
+const MAX_QUESTIONS: u64 = 255
+const MAX_NAME_BYTES: u64 = 255
+const MAX_CHOICE_CRITERIA: u64 = 255
+const MAX_SCORE_LEVELS: u64 = 10
+const MAX_ASSET_DECODED_BYTES: u64 = 4194304
+const MAX_ERROR_TEXT_BYTES: u64 = 256
+
+pub enum WireError {
+    BodyTooLarge { limit: u64 },
+    MalformedJson,
+    JsonTooDeep { limit: u64 },
+    NotAnObject { field: str },
+    MissingField { field: str },
+    InvalidField { field: str },
+    DuplicateField { field: str },
+    EmptyField { field: str },
+    NonFiniteNumber { field: str },
+    TooManyQuestions { limit: u64 },
+    TooManyAssets { limit: u64 },
+    UnknownPrimitive { question: str },
+    KindMismatch { question: str },
+    MissingResult { question: str },
+    ExtraResult { question: str },
+    UnsupportedAssetPart { asset: str },
+    InvalidAsset { asset: str },
+    AssetTooLarge { asset: str, limit: u64 },
+    UnsupportedState,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireKind {
+    Noul,
+    Choice,
+    Score,
+    Box,
+}
+
+pub struct WireChoiceEntry {
+    pub label: str
+    pub description: std.json.Value
+}
+
+pub enum WireCriteria {
+    None,
+    Noul { true_value: Option<std.json.Value>, false_value: Option<std.json.Value> },
+    Choice { entries: Vec<WireChoiceEntry> },
+    Score { levels: Vec<std.json.Value> },
+}
+
+pub struct WireQuestion {
+    pub name: str
+    pub kind: WireKind
+    pub instructions: Option<std.json.Value>
+    pub criteria: WireCriteria
+}
+
+pub struct WireAsset {
+    pub name: str
+    pub format: str
+    pub data_base64: str
+}
+
+pub struct SystemOneRequest {
+    pub model: Option<str>
+    pub state: std.json.Value
+    pub questions: Vec<WireQuestion>
+    pub assets: Vec<WireAsset>
+    pub long_context: bool
+}
+
+@derive(Copy)
+pub struct WireUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(Copy)
+pub struct WireBoxCoords {
+    pub top: f64
+    pub bottom: f64
+    pub left: f64
+    pub right: f64
+}
+
+pub enum WireAnswerValue {
+    Noul { value: f64 },
+    Choice { value: str, confidence: f64, probabilities: Vec<ChoiceProbability> },
+    Score { value: f64, confidence: f64, legend: Vec<ScoreLevel>, probabilities: Vec<ScoreProbability> },
+    Box { coords: WireBoxCoords, confidence: Option<f64> },
+}
+
+pub struct WireAnswer {
+    pub name: str
+    pub value: WireAnswerValue
+}
+
+pub struct WireResponse {
+    pub model: str
+    pub answers: Vec<WireAnswer>
+    pub usage: WireUsage
+}
+
+pub struct ApiValidationError {
+    pub location: str
+    pub message: str
+    pub kind: str
+}
+
+pub struct ApiError {
+    pub status: u64
+    pub detail_text: str
+    pub validation: Vec<ApiValidationError>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiFailureKind {
+    Authentication,
+    RateLimit,
+    ClientRequest,
+    Server,
+}
+
+// Distinguishes authentication, rate limit, request and server failures; the
+// 2xx range classifies as .None (not a failure).
+pub fn classify_api_status(status: u64) -> Option<ApiFailureKind> {
+    if status == 401 || status == 403 {
+        return .Some(.Authentication)
+    }
+    if status == 429 {
+        return .Some(.RateLimit)
+    }
+    if status >= 500 {
+        return .Some(.Server)
+    }
+    if status >= 400 {
+        return .Some(.ClientRequest)
+    }
+    .None
+}
+
+// Model discovery (BJ-019): documented GET /v1/models metadata only. Model IDs
+// are never guessed or substituted; absent usage metadata stays unknown.
+pub struct ModelCard {
+    pub name: str
+    pub description: str
+    pub release_date: str
+}
+
+pub fn decode_models_response(text: str) -> Result<Vec<ModelCard>, WireError> {
+    if text.len() > MAX_RESPONSE_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_RESPONSE_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    check_depth(value, 1)?
+    let (keys, values) = as_object("models", value)?
+    let .Some(models_value) = object_get("models", keys, values, "models")? else {
+        return .Err(.MissingField { field: "models" })
+    }
+    let items = match models_value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "models" }),
+    }
+    let cards: Vec<ModelCard> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let (item_keys, item_values) = as_object("models[${index}]", items[index].clone())?
+        object_reject_unknown("models[${index}]", item_keys, ["name", "description", "release_date"])?
+        let .Some(name_value) = object_get("models[${index}]", item_keys, item_values, "name")? else {
+            return .Err(.MissingField { field: "models[${index}].name" })
+        }
+        let .Some(description_value) = object_get("models[${index}]", item_keys, item_values, "description")? else {
+            return .Err(.MissingField { field: "models[${index}].description" })
+        }
+        let .Some(release_value) = object_get("models[${index}]", item_keys, item_values, "release_date")? else {
+            return .Err(.MissingField { field: "models[${index}].release_date" })
+        }
+        let name = bounded_text("models[${index}].name", name_value)?
+        let description = match description_value {
+            .Str { value: rendered } => rendered.clone(),
+            _ => return .Err(.InvalidField { field: "models[${index}].description" }),
+        }
+        let release_date = match release_value {
+            .Str { value: rendered } => rendered.clone(),
+            _ => return .Err(.InvalidField { field: "models[${index}].release_date" }),
+        }
+        cards.push(ModelCard { name, description, release_date })
+        index += 1
+    }
+    .Ok(cards)
+}
+
+// The API requires body model and query model to match exactly when both are
+// supplied; BloodJev never falls back or substitutes a different model.
+pub fn model_selection_matches(body_model: Option<str>, query_model: Option<str>) -> Result<(), WireError> {
+    if body_model is .Some(body) {
+        if query_model is .Some(query) {
+            if body != query {
+                return .Err(.InvalidField { field: "model" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+// ---------------------------------------------------------------------------
+
+fn as_object(field: str, move value: std.json.Value) -> Result<(buf<str>, buf<std.json.Value>), WireError> {
+    match value {
+        .Object { keys, values } => .Ok((keys, values)),
+        _ => .Err(.NotAnObject { field: field.clone() }),
+    }
+}
+
+// Finds a key in an object; duplicate keys fail closed.
+fn object_get(field: str, keys: buf<str>, values: buf<std.json.Value>, key: str) -> Result<Option<std.json.Value>, WireError> {
+    let found: Option<std.json.Value> = .None
+    let index: u64 = 0
+    while index < keys.len() {
+        if keys[index] == key {
+            if found is .Some(_) {
+                return .Err(.DuplicateField { field: "${field}.${key}" })
+            }
+            found = .Some(values[index].clone())
+        }
+        index += 1
+    }
+    .Ok(found)
+}
+
+fn object_reject_unknown(field: str, keys: buf<str>, allowed: [str]) -> Result<(), WireError> {
+    let index: u64 = 0
+    while index < keys.len() {
+        let key = keys[index]
+        let known = false
+        for name in allowed {
+            if name == key {
+                known = true
+            }
+        }
+        if !known {
+            return .Err(.InvalidField { field: "${field}.${key}" })
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+fn require_keys_unique(field: str, keys: buf<str>) -> Result<(), WireError> {
+    let seen: Vec<str> = []
+    let index: u64 = 0
+    while index < keys.len() {
+        let key = keys[index]
+        if seen.contains(key.clone()) {
+            return .Err(.DuplicateField { field: "${field}.${key}" })
+        }
+        seen.push(key.clone())
+        index += 1
+    }
+    .Ok(())
+}
+
+fn check_depth(value: std.json.Value, depth: u64) -> Result<(), WireError> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err(.JsonTooDeep { limit: MAX_JSON_DEPTH })
+    }
+    match value {
+        .List { items } => {
+            let index: u64 = 0
+            while index < items.len() {
+                check_depth(items[index], depth + 1)?
+                index += 1
+            }
+        },
+        .Object { values, .. } => {
+            let index: u64 = 0
+            while index < values.len() {
+                check_depth(values[index], depth + 1)?
+                index += 1
+            }
+        },
+        _ => (),
+    }
+    .Ok(())
+}
+
+fn number_f64(field: str, value: std.json.Value) -> Result<f64, WireError> {
+    match value {
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+            if !std.f64.is_finite(parsed) {
+                return .Err(.NonFiniteNumber { field: field.clone() })
+            }
+            .Ok(parsed)
+        },
+        _ => .Err(.InvalidField { field: field.clone() }),
+    }
+}
+
+fn number_u64(field: str, value: std.json.Value) -> Result<u64, WireError> {
+    match value {
+        .Number { value: number } => {
+            let parsed = std.num.parse_u64(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+            .Ok(parsed)
+        },
+        _ => .Err(.InvalidField { field: field.clone() }),
+    }
+}
+
+fn probability_value(field: str, value: std.json.Value) -> Result<f64, WireError> {
+    let parsed = number_f64(field, value)?
+    if parsed < 0.0 || parsed > 1.0 {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(parsed)
+}
+
+fn bounded_text(field: str, value: std.json.Value) -> Result<str, WireError> {
+    match value {
+        .Str { value: text } => {
+            if text.trim().is_empty() {
+                return .Err(.EmptyField { field: field.clone() })
+            }
+            if text.len() > MAX_NAME_BYTES {
+                return .Err(.InvalidField { field: field.clone() })
+            }
+            .Ok(text.clone())
+        },
+        _ => .Err(.InvalidField { field: field.clone() }),
+    }
+}
+
+fn check_free_content(field: str, value: std.json.Value, allow_null: bool) -> Result<(), WireError> {
+    match value {
+        .Null => {
+            if allow_null {
+                .Ok(())
+            } else {
+                .Err(.InvalidField { field: field.clone() })
+            }
+        },
+        .Bool { .. } => .Ok(()),
+        .Number { .. } => {
+            number_f64(field, value)?;
+            .Ok(())
+        },
+        .Str { .. } => .Ok(()),
+        .List { .. } => {
+            check_depth(value, 1)?;
+            .Ok(())
+        },
+        .Object { .. } => {
+            check_depth(value, 1)?;
+            .Ok(())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request construction
+// ---------------------------------------------------------------------------
+
+fn validate_question(move question: WireQuestion) -> Result<WireQuestion, WireError> {
+    if question.name.trim().is_empty() {
+        return .Err(.EmptyField { field: "questions" })
+    }
+    if question.name.len() > MAX_NAME_BYTES {
+        return .Err(.InvalidField { field: "questions.${question.name}" })
+    }
+    match question.instructions {
+        .Some(value) => check_free_content("questions.${question.name}.instructions", value, true)?,
+        .None => (),
+    }
+    match question.criteria {
+        .None => {
+            if question.kind != .Noul && question.kind != .Box {
+                return .Err(.MissingField { field: "questions.${question.name}.criteria" })
+            }
+        },
+        .Noul { true_value, false_value } => {
+            if question.kind != .Noul {
+                return .Err(.InvalidField { field: "questions.${question.name}.criteria" })
+            }
+            if true_value is .Some(value) {
+                check_free_content("questions.${question.name}.criteria.true", value, true)?
+            }
+            if false_value is .Some(value) {
+                check_free_content("questions.${question.name}.criteria.false", value, true)?
+            }
+        },
+        .Choice { entries } => {
+            if question.kind != .Choice {
+                return .Err(.InvalidField { field: "questions.${question.name}.criteria" })
+            }
+            if entries.len() < 1 || entries.len() > MAX_CHOICE_CRITERIA {
+                return .Err(.InvalidField { field: "questions.${question.name}.criteria" })
+            }
+            let seen: Vec<str> = []
+            for entry in entries {
+                if entry.label.trim().is_empty() {
+                    return .Err(.EmptyField { field: "questions.${question.name}.criteria" })
+                }
+                if seen.contains(entry.label.clone()) {
+                    return .Err(.DuplicateField { field: "questions.${question.name}.criteria.${entry.label}" })
+                }
+                seen.push(entry.label.clone())
+                check_free_content("questions.${question.name}.criteria.${entry.label}", entry.description, true)?
+            }
+        },
+        .Score { levels } => {
+            if question.kind != .Score {
+                return .Err(.InvalidField { field: "questions.${question.name}.criteria" })
+            }
+            if levels.len() < 1 || levels.len() > MAX_SCORE_LEVELS {
+                return .Err(.InvalidField { field: "questions.${question.name}.criteria" })
+            }
+            let index: u64 = 0
+            for level in levels {
+                check_free_content("questions.${question.name}.criteria[${index}]", level, false)?
+                index += 1
+            }
+        },
+    }
+    .Ok(question)
+}
+
+fn validate_asset(move asset: WireAsset) -> Result<WireAsset, WireError> {
+    if asset.name.trim().is_empty() {
+        return .Err(.EmptyField { field: "assets" })
+    }
+    if asset.name.len() > MAX_NAME_BYTES {
+        return .Err(.InvalidField { field: "assets.${asset.name}" })
+    }
+    if asset.format != "png" && asset.format != "jpg" && asset.format != "jpeg" {
+        return .Err(.InvalidField { field: "assets.${asset.name}.format" })
+    }
+    if asset.data_base64.is_empty() {
+        return .Err(.MissingField { field: "assets.${asset.name}.data_base64" })
+    }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(asset.data_base64), std.enc.Base64.Standard) catch {
+        _ => return .Err(.InvalidAsset { asset: asset.name.clone() }),
+    }
+    if decoded.len() > MAX_ASSET_DECODED_BYTES {
+        return .Err(.AssetTooLarge { asset: asset.name.clone(), limit: MAX_ASSET_DECODED_BYTES })
+    }
+    if decoded.is_empty() {
+        return .Err(.InvalidAsset { asset: asset.name.clone() })
+    }
+    .Ok(asset)
+}
+
+pub fn SystemOneRequest.new(
+    move model: Option<str>,
+    move state: std.json.Value,
+    move questions: Vec<WireQuestion>,
+    move assets: Vec<WireAsset>,
+    long_context: bool,
+) -> Result<SystemOneRequest, WireError> {
+    match state {
+        .Str { .. } => (),
+        .List { .. } => (),
+        .Object { .. } => (),
+        _ => return .Err(.UnsupportedState),
+    }
+    check_depth(state, 1)?
+    if model is .Some(name) {
+        if name.trim().is_empty() {
+            return .Err(.EmptyField { field: "model" })
+        }
+    }
+    if questions.is_empty() {
+        return .Err(.MissingField { field: "questions" })
+    }
+    if questions.len() > MAX_QUESTIONS {
+        return .Err(.TooManyQuestions { limit: MAX_QUESTIONS })
+    }
+    if assets.len() > MAX_QUESTIONS {
+        return .Err(.TooManyAssets { limit: MAX_QUESTIONS })
+    }
+    let validated: Vec<WireQuestion> = []
+    for question in questions {
+        validated.push(validate_question(question.clone())?)
+    }
+    std.sort.sort_by_key(mut validated, |question| -> str { question.name.clone() })
+    let seen: Vec<str> = []
+    for question in validated {
+        if seen.contains(question.name.clone()) {
+            return .Err(.DuplicateField { field: "questions.${question.name}" })
+        }
+        seen.push(question.name.clone())
+    }
+    let validated_assets: Vec<WireAsset> = []
+    for asset in assets {
+        validated_assets.push(validate_asset(asset.clone())?)
+    }
+    std.sort.sort_by_key(mut validated_assets, |asset| -> str { asset.name.clone() })
+    let seen_assets: Vec<str> = []
+    for asset in validated_assets {
+        if seen_assets.contains(asset.name.clone()) {
+            return .Err(.DuplicateField { field: "assets.${asset.name}" })
+        }
+        seen_assets.push(asset.name.clone())
+    }
+    .Ok(SystemOneRequest {
+        model,
+        state,
+        questions: validated,
+        assets: validated_assets,
+        long_context,
+    })
+}
+
+pub fn find_question(request: SystemOneRequest, name: str) -> Option<WireQuestion> {
+    for question in request.questions {
+        if question.name == name {
+            return .Some(question.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Request encoding
+// ---------------------------------------------------------------------------
+
+fn write_json_value(mut writer: std.json.Writer, field: str, value: std.json.Value) -> Result<(), WireError> {
+    match value {
+        .Null => writer.null(),
+        .Bool { value: flag } => writer.bool(flag),
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+            if !std.f64.is_finite(parsed) {
+                return .Err(.NonFiniteNumber { field: field.clone() })
+            }
+            writer.raw(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+        },
+        .Str { value: text } => writer.str(text),
+        .List { items } => {
+            writer.begin_array()
+            let index: u64 = 0
+            while index < items.len() {
+                write_json_value(mut writer, field, items[index])?
+                index += 1
+            }
+            writer.end_array()
+        },
+        .Object { keys, values } => {
+            writer.begin_object()
+            let index: u64 = 0
+            while index < keys.len() {
+                writer.key(keys[index])
+                write_json_value(mut writer, field, values[index])?
+                index += 1
+            }
+            writer.end_object()
+        },
+    }
+    .Ok(())
+}
+
+fn write_criteria(mut writer: std.json.Writer, field: str, criteria: WireCriteria) -> Result<(), WireError> {
+    match criteria {
+        .None => (),
+        .Noul { true_value, false_value } => {
+            writer.key("criteria")
+            writer.begin_object()
+            if false_value is .Some(value) {
+                writer.key("false")
+                write_json_value(mut writer, "${field}.criteria.false", value)?
+            }
+            if true_value is .Some(value) {
+                writer.key("true")
+                write_json_value(mut writer, "${field}.criteria.true", value)?
+            }
+            writer.end_object()
+        },
+        .Choice { entries } => {
+            writer.key("criteria")
+            writer.begin_object()
+            for entry in entries {
+                writer.key(entry.label)
+                write_json_value(mut writer, "${field}.criteria.${entry.label}", entry.description)?
+            }
+            writer.end_object()
+        },
+        .Score { levels } => {
+            writer.key("criteria")
+            writer.begin_array()
+            let index: u64 = 0
+            for level in levels {
+                write_json_value(mut writer, "${field}.criteria[${index}]", level)?
+                index += 1
+            }
+            writer.end_array()
+        },
+    }
+    .Ok(())
+}
+
+fn write_question_body(mut writer: std.json.Writer, field: str, question: WireQuestion) -> Result<(), WireError> {
+    writer.begin_object()
+    match question.criteria {
+        .None => (),
+        _ => write_criteria(mut writer, field, question.criteria)?,
+    }
+    if question.instructions is .Some(value) {
+        writer.key("instructions")
+        write_json_value(mut writer, "${field}.instructions", value)?
+    }
+    writer.key("type")
+    writer.str(match question.kind {
+        .Noul => "noul",
+        .Choice => "choice",
+        .Score => "score",
+        .Box => "box",
+    })
+    writer.end_object()
+    .Ok(())
+}
+
+fn write_asset_body(mut writer: std.json.Writer, field: str, asset: WireAsset) -> Result<(), WireError> {
+    writer.begin_object()
+    writer.key("data_base64")
+    writer.str(asset.data_base64)
+    writer.key("format")
+    writer.str(asset.format)
+    writer.key("type")
+    writer.str("image")
+    writer.end_object()
+    .Ok(())
+}
+
+pub fn encode_request(request: SystemOneRequest) -> Result<str, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if !request.assets.is_empty() {
+        writer.key("assets")
+        writer.begin_object()
+        for asset in request.assets {
+            writer.key(asset.name)
+            write_asset_body(mut writer, "assets.${asset.name}", asset)?
+        }
+        writer.end_object()
+    }
+    if request.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("questions")
+    writer.begin_object()
+    for question in request.questions {
+        writer.key(question.name)
+        write_question_body(mut writer, "questions.${question.name}", question)?
+    }
+    writer.end_object()
+    writer.key("state")
+    write_json_value(mut writer, "state", request.state)?
+    writer.end_object()
+    let text = writer.finish()
+    if text.len() > MAX_REQUEST_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_REQUEST_BYTES })
+    }
+    .Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Request decoding
+// ---------------------------------------------------------------------------
+
+fn decode_noul_criteria(field: str, move value: std.json.Value) -> Result<WireCriteria, WireError> {
+    let (keys, values) = as_object(field, value)?
+    object_reject_unknown(field, keys, ["true", "false"])?
+    let true_value = object_get(field, keys, values, "true")?
+    let false_value = object_get(field, keys, values, "false")?
+    if true_value is .Some(content) {
+        check_free_content("${field}.true", content, true)?
+    }
+    if false_value is .Some(content) {
+        check_free_content("${field}.false", content, true)?
+    }
+    .Ok(.Noul { true_value, false_value })
+}
+
+fn decode_choice_criteria(field: str, move value: std.json.Value) -> Result<WireCriteria, WireError> {
+    let (keys, values) = as_object(field, value)?
+    require_keys_unique(field, keys)?
+    if keys.len() < 1 || keys.len() > MAX_CHOICE_CRITERIA {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    let entries: Vec<WireChoiceEntry> = []
+    let index: u64 = 0
+    while index < keys.len() {
+        let label = keys[index].clone()
+        if label.trim().is_empty() {
+            return .Err(.EmptyField { field: field.clone() })
+        }
+        let description = values[index].clone()
+        check_free_content("${field}.${label}", description, true)?
+        entries.push(WireChoiceEntry { label, description })
+        index += 1
+    }
+    std.sort.sort_by_key(mut entries, |entry| -> str { entry.label.clone() })
+    .Ok(.Choice { entries })
+}
+
+fn decode_score_criteria(field: str, move value: std.json.Value) -> Result<WireCriteria, WireError> {
+    let items = match value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: field.clone() }),
+    }
+    if items.len() < 1 || items.len() > MAX_SCORE_LEVELS {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    let levels: Vec<std.json.Value> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let level = items[index].clone()
+        check_free_content("${field}[${index}]", level, false)?
+        levels.push(level)
+        index += 1
+    }
+    .Ok(.Score { levels })
+}
+
+fn decode_question(field: str, name: str, move value: std.json.Value) -> Result<WireQuestion, WireError> {
+    let (keys, values) = as_object(field, value)?
+    object_reject_unknown(field, keys, ["type", "instructions", "criteria"])?
+    let .Some(kind_value) = object_get(field, keys, values, "type")? else {
+        return .Err(.MissingField { field: "${field}.type" })
+    }
+    let kind_text = bounded_text("${field}.type", kind_value)?
+    let kind: WireKind = match kind_text {
+        "noul" => .Noul,
+        "choice" => .Choice,
+        "score" => .Score,
+        "box" => .Box,
+        _ => return .Err(.UnknownPrimitive { question: name.clone() }),
+    }
+    let instructions = object_get(field, keys, values, "instructions")?
+    let criteria_value = object_get(field, keys, values, "criteria")?
+    let criteria: WireCriteria = match kind {
+        .Noul => match criteria_value {
+            .Some(raw) => decode_noul_criteria("${field}.criteria", raw)?,
+            .None => .None,
+        },
+        .Choice => {
+            let .Some(raw) = criteria_value else {
+                return .Err(.MissingField { field: "${field}.criteria" })
+            }
+            decode_choice_criteria("${field}.criteria", raw)?
+        },
+        .Score => {
+            let .Some(raw) = criteria_value else {
+                return .Err(.MissingField { field: "${field}.criteria" })
+            }
+            decode_score_criteria("${field}.criteria", raw)?
+        },
+        .Box => {
+            if criteria_value is .Some(_) {
+                return .Err(.InvalidField { field: "${field}.criteria" })
+            }
+            .None
+        },
+    }
+    if instructions is .Some(content) {
+        check_free_content("${field}.instructions", content, true)?
+    }
+    .Ok(WireQuestion { name: name.clone(), kind, instructions, criteria })
+}
+
+fn decode_asset(field: str, name: str, move value: std.json.Value) -> Result<WireAsset, WireError> {
+    let (keys, values) = as_object(field, value)?
+    object_reject_unknown(field, keys, ["type", "format", "data_base64", "part"])?
+    let .Some(type_value) = object_get(field, keys, values, "type")? else {
+        return .Err(.MissingField { field: "${field}.type" })
+    }
+    let type_text = bounded_text("${field}.type", type_value)?
+    if type_text != "image" {
+        return .Err(.InvalidField { field: "${field}.type" })
+    }
+    if object_get(field, keys, values, "part")? is .Some(_) {
+        return .Err(.UnsupportedAssetPart { asset: name.clone() })
+    }
+    let .Some(format_value) = object_get(field, keys, values, "format")? else {
+        return .Err(.MissingField { field: "${field}.format" })
+    }
+    let format = bounded_text("${field}.format", format_value)?
+    let .Some(data_value) = object_get(field, keys, values, "data_base64")? else {
+        return .Err(.MissingField { field: "${field}.data_base64" })
+    }
+    let data_base64 = bounded_text("${field}.data_base64", data_value)?
+    validate_asset(WireAsset { name: name.clone(), format, data_base64 })
+}
+
+pub fn decode_request(text: str) -> Result<SystemOneRequest, WireError> {
+    if text.len() > MAX_REQUEST_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_REQUEST_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    check_depth(value, 1)?
+    let (keys, values) = as_object("request", value)?
+    object_reject_unknown("request", keys, ["model", "state", "questions", "assets"])?
+    let model_value = object_get("request", keys, values, "model")?
+    let model: Option<str> = match model_value {
+        .Some(value) => .Some(bounded_text("model", value)?),
+        .None => .None,
+    }
+    let .Some(state_value) = object_get("request", keys, values, "state")? else {
+        return .Err(.MissingField { field: "state" })
+    }
+    let .Some(questions_value) = object_get("request", keys, values, "questions")? else {
+        return .Err(.MissingField { field: "questions" })
+    }
+    let (question_keys, question_values) = as_object("questions", questions_value)?
+    require_keys_unique("questions", question_keys)?
+    if question_keys.len() < 1 {
+        return .Err(.MissingField { field: "questions" })
+    }
+    if question_keys.len() > MAX_QUESTIONS {
+        return .Err(.TooManyQuestions { limit: MAX_QUESTIONS })
+    }
+    let questions: Vec<WireQuestion> = []
+    let index: u64 = 0
+    while index < question_keys.len() {
+        let name = question_keys[index]
+        if name.trim().is_empty() {
+            return .Err(.EmptyField { field: "questions" })
+        }
+        if name.len() > MAX_NAME_BYTES {
+            return .Err(.InvalidField { field: "questions.${name}" })
+        }
+        questions.push(decode_question("questions.${name}", name, question_values[index].clone())?)
+        index += 1
+    }
+    let assets: Vec<WireAsset> = []
+    if object_get("request", keys, values, "assets")? is .Some(assets_value) {
+        let (asset_keys, asset_values) = as_object("assets", assets_value)?
+        require_keys_unique("assets", asset_keys)?
+        if asset_keys.len() < 1 {
+            return .Err(.InvalidField { field: "assets" })
+        }
+        if asset_keys.len() > MAX_QUESTIONS {
+            return .Err(.TooManyAssets { limit: MAX_QUESTIONS })
+        }
+        let asset_index: u64 = 0
+        while asset_index < asset_keys.len() {
+            let name = asset_keys[asset_index]
+            assets.push(decode_asset("assets.${name}", name, asset_values[asset_index].clone())?)
+            asset_index += 1
+        }
+    }
+    SystemOneRequest.new(model, state_value, questions, assets, false)
+}
+
+// ---------------------------------------------------------------------------
+// Response decoding
+// ---------------------------------------------------------------------------
+
+fn decode_choice_probabilities(
+    field: str,
+    move value: std.json.Value,
+    entries: Vec<WireChoiceEntry>,
+) -> Result<Vec<ChoiceProbability>, WireError> {
+    let (keys, values) = as_object(field, value)?
+    require_keys_unique(field, keys)?
+    if keys.len() != entries.len() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    let probabilities: Vec<ChoiceProbability> = []
+    let index: u64 = 0
+    while index < keys.len() {
+        let label = keys[index].clone()
+        let declared = false
+        for entry in entries {
+            if entry.label == label {
+                declared = true
+            }
+        }
+        if !declared {
+            return .Err(.InvalidField { field: "${field}.${label}" })
+        }
+        probabilities.push(ChoiceProbability {
+            label,
+            value: probability_value("${field}.${label}", values[index])?,
+        })
+        index += 1
+    }
+    .Ok(probabilities)
+}
+
+fn decode_score_answer(
+    field: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    levels: Vec<std.json.Value>,
+) -> Result<WireAnswerValue, WireError> {
+    object_reject_unknown(field, keys, ["type", "score", "confidence", "legend", "probabilities"])?
+    let .Some(score_value) = object_get(field, keys, values, "score")? else {
+        return .Err(.MissingField { field: "${field}.score" })
+    }
+    let score = number_f64("${field}.score", score_value)?
+    let .Some(confidence_value) = object_get(field, keys, values, "confidence")? else {
+        return .Err(.MissingField { field: "${field}.confidence" })
+    }
+    let confidence = probability_value("${field}.confidence", confidence_value)?
+    let .Some(legend_value) = object_get(field, keys, values, "legend")? else {
+        return .Err(.MissingField { field: "${field}.legend" })
+    }
+    let (legend_keys, legend_values) = as_object("${field}.legend", legend_value)?
+    require_keys_unique("${field}.legend", legend_keys)?
+    if legend_keys.len() != levels.len() {
+        return .Err(.InvalidField { field: "${field}.legend" })
+    }
+    let legend: Vec<ScoreLevel> = []
+    let index: u64 = 0
+    while index < legend_keys.len() {
+        let expected_key = std.text.show(index)
+        if legend_keys[index] != expected_key {
+            return .Err(.InvalidField { field: "${field}.legend" })
+        }
+        let level_value = legend_values[index].clone()
+        let .Some(expected_level) = levels.get_view(index) else {
+            return .Err(.InvalidField { field: "${field}.legend" })
+        }
+        if canonical_json(level_value)? != canonical_json(expected_level)? {
+            return .Err(.InvalidField { field: "${field}.legend[${index}]" })
+        }
+        legend.push(ScoreLevel { index, value: level_value })
+        index += 1
+    }
+    let .Some(probabilities_value) = object_get(field, keys, values, "probabilities")? else {
+        return .Err(.MissingField { field: "${field}.probabilities" })
+    }
+    let (probability_keys, probability_values) = as_object("${field}.probabilities", probabilities_value)?
+    require_keys_unique("${field}.probabilities", probability_keys)?
+    if probability_keys.len() != levels.len() {
+        return .Err(.InvalidField { field: "${field}.probabilities" })
+    }
+    let probabilities: Vec<ScoreProbability> = []
+    let probability_index: u64 = 0
+    while probability_index < probability_keys.len() {
+        let expected_key = std.text.show(probability_index)
+        if probability_keys[probability_index] != expected_key {
+            return .Err(.InvalidField { field: "${field}.probabilities" })
+        }
+        probabilities.push(ScoreProbability {
+            index: probability_index,
+            value: probability_value("${field}.probabilities.${expected_key}", probability_values[probability_index])?,
+        })
+        probability_index += 1
+    }
+    .Ok(.Score { value: score, confidence, legend, probabilities })
+}
+
+fn decode_box_answer(field: str, keys: buf<str>, values: buf<std.json.Value>) -> Result<WireAnswerValue, WireError> {
+    object_reject_unknown(field, keys, ["type", "box", "confidence"])?
+    let .Some(box_value) = object_get(field, keys, values, "box")? else {
+        return .Err(.MissingField { field: "${field}.box" })
+    }
+    let (box_keys, box_values) = as_object("${field}.box", box_value)?
+    object_reject_unknown("${field}.box", box_keys, ["top", "bottom", "left", "right"])?
+    let .Some(top_value) = object_get("${field}.box", box_keys, box_values, "top")? else {
+        return .Err(.MissingField { field: "${field}.box.top" })
+    }
+    let .Some(bottom_value) = object_get("${field}.box", box_keys, box_values, "bottom")? else {
+        return .Err(.MissingField { field: "${field}.box.bottom" })
+    }
+    let .Some(left_value) = object_get("${field}.box", box_keys, box_values, "left")? else {
+        return .Err(.MissingField { field: "${field}.box.left" })
+    }
+    let .Some(right_value) = object_get("${field}.box", box_keys, box_values, "right")? else {
+        return .Err(.MissingField { field: "${field}.box.right" })
+    }
+    let coords = WireBoxCoords {
+        top: probability_value("${field}.box.top", top_value)?,
+        bottom: probability_value("${field}.box.bottom", bottom_value)?,
+        left: probability_value("${field}.box.left", left_value)?,
+        right: probability_value("${field}.box.right", right_value)?,
+    }
+    if coords.top > coords.bottom || coords.left > coords.right {
+        return .Err(.InvalidField { field: "${field}.box" })
+    }
+    let .Some(confidence_value) = object_get(field, keys, values, "confidence")? else {
+        return .Err(.MissingField { field: "${field}.confidence" })
+    }
+    let confidence: Option<f64> = match confidence_value {
+        .Null => .None,
+        value => .Some(probability_value("${field}.confidence", value)?),
+    }
+    .Ok(.Box { coords, confidence })
+}
+
+fn decode_answer(question: WireQuestion, field: str, move value: std.json.Value) -> Result<WireAnswerValue, WireError> {
+    let (keys, values) = as_object(field, value)?
+    let .Some(type_value) = object_get(field, keys, values, "type")? else {
+        return .Err(.MissingField { field: "${field}.type" })
+    }
+    let type_text = bounded_text("${field}.type", type_value)?
+    let expected_type = match question.kind {
+        .Noul => "noul",
+        .Choice => "choice",
+        .Score => "score",
+        .Box => "box",
+    }
+    if type_text != expected_type {
+        return .Err(.KindMismatch { question: question.name.clone() })
+    }
+    match question.kind {
+        .Noul => {
+            object_reject_unknown(field, keys, ["type", "noul"])?;
+            let .Some(noul_value) = object_get(field, keys, values, "noul")? else {
+                return .Err(.MissingField { field: "${field}.noul" })
+            }
+            .Ok(.Noul { value: probability_value("${field}.noul", noul_value)? })
+        },
+        .Choice => {
+            object_reject_unknown(field, keys, ["type", "choice", "confidence", "probabilities"])?;
+            let .Some(choice_value) = object_get(field, keys, values, "choice")? else {
+                return .Err(.MissingField { field: "${field}.choice" })
+            }
+            let choice = bounded_text("${field}.choice", choice_value)?
+            let .Some(confidence_value) = object_get(field, keys, values, "confidence")? else {
+                return .Err(.MissingField { field: "${field}.confidence" })
+            }
+            let confidence = probability_value("${field}.confidence", confidence_value)?
+            let .Some(probabilities_value) = object_get(field, keys, values, "probabilities")? else {
+                return .Err(.MissingField { field: "${field}.probabilities" })
+            }
+            let .Choice { entries } = question.criteria else {
+                return .Err(.KindMismatch { question: question.name.clone() })
+            }
+            let probabilities = decode_choice_probabilities("${field}.probabilities", probabilities_value, entries)?
+            .Ok(.Choice { value: choice, confidence, probabilities })
+        },
+        .Score => {
+            let .Score { levels } = question.criteria else {
+                return .Err(.KindMismatch { question: question.name.clone() })
+            }
+            decode_score_answer(field, keys, values, levels)
+        },
+        .Box => decode_box_answer(field, keys, values),
+    }
+}
+
+pub fn decode_response(text: str, request: SystemOneRequest) -> Result<WireResponse, WireError> {
+    if text.len() > MAX_RESPONSE_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_RESPONSE_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    check_depth(value, 1)?
+    let (keys, values) = as_object("response", value)?
+    // Unknown envelope metadata is tolerated (documented); duplicates still fail
+    // because every lookup below fails closed on duplicate keys.
+    let .Some(model_value) = object_get("response", keys, values, "model")? else {
+        return .Err(.MissingField { field: "model" })
+    }
+    let model = bounded_text("model", model_value)?
+    let .Some(answers_value) = object_get("response", keys, values, "answers")? else {
+        return .Err(.MissingField { field: "answers" })
+    }
+    let (answer_keys, answer_values) = as_object("answers", answers_value)?
+    require_keys_unique("answers", answer_keys)?
+    if answer_keys.len() < 1 {
+        return .Err(.MissingField { field: "answers" })
+    }
+    if answer_keys.len() != request.questions.len() {
+        return .Err(.InvalidField { field: "answers" })
+    }
+    let answers: Vec<WireAnswer> = []
+    let index: u64 = 0
+    while index < answer_keys.len() {
+        let name = answer_keys[index]
+        let .Some(question) = find_question(request, name) else {
+            return .Err(.ExtraResult { question: name.clone() })
+        }
+        answers.push(WireAnswer {
+            name: name.clone(),
+            value: decode_answer(question, "answers.${name}", answer_values[index].clone())?,
+        })
+        index += 1
+    }
+    for question in request.questions {
+        let answered = false
+        for answer in answers {
+            if answer.name == question.name {
+                answered = true
+            }
+        }
+        if !answered {
+            return .Err(.MissingResult { question: question.name.clone() })
+        }
+    }
+    let .Some(usage_value) = object_get("response", keys, values, "usage")? else {
+        return .Err(.MissingField { field: "usage" })
+    }
+    let (usage_keys, usage_values) = as_object("usage", usage_value)?
+    object_reject_unknown("usage", usage_keys, ["input_tokens", "output_tokens"])?
+    let .Some(input_value) = object_get("usage", usage_keys, usage_values, "input_tokens")? else {
+        return .Err(.MissingField { field: "usage.input_tokens" })
+    }
+    let .Some(output_value) = object_get("usage", usage_keys, usage_values, "output_tokens")? else {
+        return .Err(.MissingField { field: "usage.output_tokens" })
+    }
+    let usage = WireUsage {
+        input_tokens: number_u64("usage.input_tokens", input_value)?,
+        output_tokens: number_u64("usage.output_tokens", output_value)?,
+    }
+    .Ok(WireResponse { model, answers, usage })
+}
+
+// ---------------------------------------------------------------------------
+// API error envelopes
+// ---------------------------------------------------------------------------
+
+fn bounded_message(text: str) -> str {
+    if text.len() <= MAX_ERROR_TEXT_BYTES {
+        text
+    } else {
+        let cut = text.floor_char_boundary(MAX_ERROR_TEXT_BYTES)
+        "${text[..cut]}..."
+    }
+}
+
+fn location_text(value: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    match value {
+        .List { items } => {
+            let index: u64 = 0
+            while index < items.len() {
+                match items[index] {
+                    .Str { value: text } => parts.push(text.clone()),
+                    .Number { value: number } => parts.push(number.text.clone()),
+                    _ => (),
+                }
+                index += 1
+            }
+        },
+        _ => (),
+    }
+    std.text.join(parts, ".")
+}
+
+pub fn decode_api_error(status: u64, text: str) -> Result<ApiError, WireError> {
+    if text.len() > MAX_RESPONSE_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_RESPONSE_BYTES })
+    }
+    let detail_text = bounded_message(text)
+    let validation: Vec<ApiValidationError> = []
+    if text.trim().is_empty() {
+        return .Ok(ApiError { status, detail_text: "", validation })
+    }
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Ok(ApiError { status, detail_text, validation }),
+    }
+    let .Ok((keys, values)) = as_object("error", value) else {
+        return .Ok(ApiError { status, detail_text, validation })
+    }
+    let .Some(detail) = object_get("error", keys, values, "detail")? else {
+        return .Ok(ApiError { status, detail_text, validation })
+    }
+    if detail is .Str { value: message } {
+        return .Ok(ApiError { status, detail_text: bounded_message(message), validation })
+    }
+    if detail is .List { items } {
+        let index: u64 = 0
+        while index < items.len() {
+            let (item_keys, item_values) = as_object("detail[${index}]", items[index].clone())?
+            let .Some(loc) = object_get("detail[${index}]", item_keys, item_values, "loc")? else {
+                return .Err(.MissingField { field: "detail[${index}].loc" })
+            }
+            let .Some(msg_value) = object_get("detail[${index}]", item_keys, item_values, "msg")? else {
+                return .Err(.MissingField { field: "detail[${index}].msg" })
+            }
+            let .Some(kind_value) = object_get("detail[${index}]", item_keys, item_values, "type")? else {
+                return .Err(.MissingField { field: "detail[${index}].type" })
+            }
+            let msg = match msg_value {
+                .Str { value: body } => bounded_message(body),
+                _ => return .Err(.InvalidField { field: "detail[${index}].msg" }),
+            }
+            let kind = match kind_value {
+                .Str { value: kind_name } => bounded_message(kind_name),
+                _ => return .Err(.InvalidField { field: "detail[${index}].type" }),
+            }
+            validation.push(ApiValidationError { location: location_text(loc), message: msg, kind })
+            index += 1
+        }
+        return .Ok(ApiError { status, detail_text: "", validation })
+    }
+    if detail is .Object { .. } {
+        let canonical = canonical_json(detail)?
+        return .Ok(ApiError { status, detail_text: bounded_message(canonical), validation })
+    }
+    .Err(.InvalidField { field: "detail" })
+}
+
+
+// ---------------------------------------------------------------------------
+// Canonical identity
+// ---------------------------------------------------------------------------
+
+fn canonical_number(field: str, number: std.json.Number) -> Result<str, WireError> {
+    let parsed = std.num.parse_f64(number.text) catch {
+        _ => return .Err(.InvalidField { field: field.clone() }),
+    }
+    if !std.f64.is_finite(parsed) {
+        return .Err(.NonFiniteNumber { field: field.clone() })
+    }
+    .Ok(std.json.Value.from_f64(parsed).encode())
+}
+
+fn write_canonical(mut writer: std.json.Writer, field: str, value: std.json.Value) -> Result<(), WireError> {
+    match value {
+        .Null => writer.null(),
+        .Bool { value: flag } => writer.bool(flag),
+        .Number { value: number } => {
+            writer.raw(canonical_number(field, number)?) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+        },
+        .Str { value: text } => writer.str(text),
+        .List { items } => {
+            writer.begin_array()
+            let index: u64 = 0
+            while index < items.len() {
+                write_canonical(mut writer, field, items[index])?
+                index += 1
+            }
+            writer.end_array()
+        },
+        .Object { keys, values } => {
+            require_keys_unique(field, keys)?
+            let order: Vec<u64> = []
+            let index: u64 = 0
+            while index < keys.len() {
+                order.push(index)
+                index += 1
+            }
+            std.sort.sort_by_key(mut order, |position| -> str { keys[position].clone() })
+            writer.begin_object()
+            for position in order {
+                writer.key(keys[position])
+                write_canonical(mut writer, field, values[position])?
+            }
+            writer.end_object()
+        },
+    }
+    .Ok(())
+}
+
+pub fn canonical_json(value: std.json.Value) -> Result<str, WireError> {
+    check_depth(value, 1)?
+    let writer = std.json.Writer.new()
+    write_canonical(mut writer, "value", value)?
+    .Ok(writer.finish())
+}
+
+fn asset_identity(asset: WireAsset) -> Result<str, WireError> {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(asset.data_base64), std.enc.Base64.Standard) catch {
+        _ => return .Err(.InvalidAsset { asset: asset.name.clone() }),
+    }
+    if decoded.is_empty() || decoded.len() > MAX_ASSET_DECODED_BYTES {
+        return .Err(.InvalidAsset { asset: asset.name.clone() })
+    }
+    .Ok(std.enc.hex_str(std.crypto.sha256(decoded.view_of())))
+}
+
+pub fn canonical_state_identity(state: std.json.Value) -> Result<str, WireError> {
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical_json(state)?))))
+}
+
+pub fn canonical_request_identity(request: SystemOneRequest) -> Result<str, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if !request.assets.is_empty() {
+        writer.key("assets")
+        writer.begin_array()
+        for asset in request.assets {
+            writer.begin_object()
+            writer.key("format")
+            writer.str(asset.format)
+            writer.key("name")
+            writer.str(asset.name)
+            writer.key("sha256")
+            writer.str(asset_identity(asset)?)
+            writer.end_object()
+        }
+        writer.end_array()
+    }
+    if request.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("questions")
+    write_canonical(mut writer, "questions", questions_value(request.questions)?)?
+    writer.key("state")
+    write_canonical(mut writer, "state", request.state)?
+    writer.end_object()
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(writer.finish()))))
+}
+
+fn questions_value(questions: Vec<WireQuestion>) -> Result<std.json.Value, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    for question in questions {
+        writer.key(question.name)
+        write_question_body(mut writer, "questions.${question.name}", question)?
+    }
+    writer.end_object()
+    let value: std.json.Value = std.json.decode(writer.finish()) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Contract content bridge
+// ---------------------------------------------------------------------------
+
+pub fn content_to_value(content: Content) -> Result<std.json.Value, std.json.Bad> fails { std.json.Bad } {
+    let writer = std.json.Writer.new()
+    write_content(mut writer, content)?
+    let value: std.json.Value = std.json.decode(writer.finish())?
+    .Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Normalization into domain results (malformed distributions fail closed)
+// ---------------------------------------------------------------------------
+
+pub fn normalize_answer(question: WireQuestion, move answer: WireAnswer) -> Result<Judgment, JudgmentError> {
+    match move answer.value {
+        .Noul { value } => {
+            let result = NoulResult.new(value)?
+            .Ok(.Noul(result))
+        },
+        .Choice { value, confidence, probabilities } => {
+            let .Choice { entries } = question.criteria else {
+                return .Err(.UnsupportedAnswer)
+            }
+            let labels: Vec<str> = []
+            for entry in entries {
+                labels.push(entry.label.clone())
+            }
+            let result = ChoiceResult.new(value, confidence, probabilities, labels.view_of())?
+            .Ok(.Choice(result))
+        },
+        .Score { value, confidence, legend, probabilities } => {
+            let result = ScoreResult.new(value, confidence, probabilities, legend)?
+            .Ok(.Score(result))
+        },
+        .Box { coords, confidence } => {
+            let result = BoxResult.new(coords.top, coords.bottom, coords.left, coords.right, confidence)?
+            .Ok(.Box(result))
+        },
+    }
+}
+
+priv fn read_fixture(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+fn canonical_of_text(text: str) -> Result<str, WireError> {
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    canonical_json(value)
+}
+
+test "official request examples round-trip canonically through the encoder" {
+    provide { std.sys.SystemFs } {
+        let paths = [
+            "fixtures/system_one/official/noul/request.json",
+            "fixtures/system_one/official/choice/request.json",
+            "fixtures/system_one/official/score/request.json",
+            "fixtures/system_one/official/box/request.json",
+        ]
+        for path in paths {
+            let .Some(text) = read_fixture(path) else {
+                assert false
+                return
+            }
+            let .Ok(request) = decode_request(text) else {
+                assert false
+                return
+            }
+            let .Ok(encoded) = encode_request(request) else {
+                assert false
+                return
+            }
+            let .Ok(before) = canonical_of_text(text) else {
+                assert false
+                return
+            }
+            let .Ok(after) = canonical_of_text(encoded) else {
+                assert false
+                return
+            }
+            assert before == after
+        }
+    }
+}
+
+test "official response examples decode to documented values" {
+    provide { std.sys.SystemFs } {
+        let .Some(request_text) = read_fixture("fixtures/system_one/official/noul/request.json") else {
+            assert false
+            return
+        }
+        let .Ok(request) = decode_request(request_text) else {
+            assert false
+            return
+        }
+        let .Some(text) = read_fixture("fixtures/system_one/official/noul/response.json") else {
+            assert false
+            return
+        }
+        let .Ok(response) = decode_response(text, request) else {
+            assert false
+            return
+        }
+        assert response.model == "jev-latest"
+        assert response.usage.input_tokens == 120
+        assert response.usage.output_tokens == 12
+        assert response.answers.len() == 1
+        let .Some(answer) = response.answers.get_view(0) else {
+            assert false
+            return
+        }
+        assert answer.name == "billing"
+        match answer.value {
+            .Noul { value } => assert value == 0.98,
+            _ => assert false,
+        }
+
+        let .Some(choice_request_text) = read_fixture("fixtures/system_one/official/choice/request.json") else {
+            assert false
+            return
+        }
+        let .Ok(choice_request) = decode_request(choice_request_text) else {
+            assert false
+            return
+        }
+        let .Some(choice_text) = read_fixture("fixtures/system_one/official/choice/response.json") else {
+            assert false
+            return
+        }
+        let .Ok(choice_response) = decode_response(choice_text, choice_request) else {
+            assert false
+            return
+        }
+        let .Some(choice_answer) = choice_response.answers.get_view(0) else {
+            assert false
+            return
+        }
+        match choice_answer.value {
+            .Choice { value, confidence, probabilities } => {
+                assert value == "calm"
+                assert confidence == 0.7
+                assert probabilities.len() == 3
+            },
+            _ => assert false,
+        }
+
+        let .Some(score_request_text) = read_fixture("fixtures/system_one/official/score/request.json") else {
+            assert false
+            return
+        }
+        let .Ok(score_request) = decode_request(score_request_text) else {
+            assert false
+            return
+        }
+        let .Some(score_text) = read_fixture("fixtures/system_one/official/score/response.json") else {
+            assert false
+            return
+        }
+        let .Ok(score_response) = decode_response(score_text, score_request) else {
+            assert false
+            return
+        }
+        let .Some(score_answer) = score_response.answers.get_view(0) else {
+            assert false
+            return
+        }
+        match score_answer.value {
+            .Score { value, confidence, legend, probabilities } => {
+                assert value == 1.7
+                assert confidence == 0.55
+                assert legend.len() == 3
+                assert probabilities.len() == 3
+            },
+            _ => assert false,
+        }
+
+        let .Some(box_request_text) = read_fixture("fixtures/system_one/official/box/request.json") else {
+            assert false
+            return
+        }
+        let .Ok(box_request) = decode_request(box_request_text) else {
+            assert false
+            return
+        }
+        let .Some(box_text) = read_fixture("fixtures/system_one/official/box/response.json") else {
+            assert false
+            return
+        }
+        let .Ok(box_response) = decode_response(box_text, box_request) else {
+            assert false
+            return
+        }
+        let .Some(box_answer) = box_response.answers.get_view(0) else {
+            assert false
+            return
+        }
+        match box_answer.value {
+            .Box { coords, confidence } => {
+                assert coords.top == 0.2
+                assert coords.bottom == 0.66
+                assert coords.left == 0.19
+                assert coords.right == 0.68
+                assert confidence is .None
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mixed synthetic request with nested unicode round-trips and decodes" {
+    provide { std.sys.SystemFs } {
+        let .Some(text) = read_fixture("fixtures/system_one/synthetic/mixed-request.json") else {
+            assert false
+            return
+        }
+        let .Ok(request) = decode_request(text) else {
+            assert false
+            return
+        }
+        let .Ok(encoded) = encode_request(request) else {
+            assert false
+            return
+        }
+        let .Ok(before) = canonical_of_text(text) else {
+            assert false
+            return
+        }
+        let .Ok(after) = canonical_of_text(encoded) else {
+            assert false
+            return
+        }
+        assert before == after
+
+        let .Some(response_text) = read_fixture("fixtures/system_one/synthetic/mixed-response.json") else {
+            assert false
+            return
+        }
+        let .Ok(response) = decode_response(response_text, request) else {
+            assert false
+            return
+        }
+        assert response.answers.len() == 3
+    }
+}
+
+test "request decoding rejects unknown fields primitives and invalid shapes" {
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"}},\"extra\":1}").is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"maybe\"}}}").is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\",\"bogus\":1}}}").is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"choice\"}}}").is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"box\",\"criteria\":{}}}}").is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{}}").is_err()
+    assert decode_request("{\"state\":null,\"questions\":{\"a\":{\"type\":\"noul\"}}}").is_err()
+    assert decode_request("{\"questions\":{\"a\":{\"type\":\"noul\"}}}").is_err()
+    assert decode_request("{not json").is_err()
+}
+
+test "duplicate json identifiers fail closed in requests and responses" {
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"},\"a\":{\"type\":\"noul\"}}}").is_err()
+    let request_text = "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"}}}"
+    let .Ok(request) = decode_request(request_text) else {
+        assert false
+        return
+    }
+    let duplicate = "{\"model\":\"m\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.5},\"a\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(duplicate, request).is_err()
+}
+
+test "missing extra and wrong-kind results fail closed" {
+    let request_text = "{\"state\":\"x\",\"questions\":{\"a\":{\"type\":\"noul\"},\"b\":{\"type\":\"noul\"}}}"
+    let .Ok(request) = decode_request(request_text) else {
+        assert false
+        return
+    }
+    let missing = "{\"model\":\"m\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(missing, request).is_err()
+
+    let extra = "{\"model\":\"m\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.5},\"c\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    match decode_response(extra, request) {
+        .Err(.ExtraResult { .. }) => (),
+        _ => assert false,
+    }
+
+    let wrong_kind = "{\"model\":\"m\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.5},\"b\":{\"type\":\"choice\",\"choice\":\"x\",\"confidence\":0.5,\"probabilities\":{\"x\":1.0}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    match decode_response(wrong_kind, request) {
+        .Err(.KindMismatch { .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "score answers must echo the requested legend and level keys" {
+    let request_text = "{\"state\":\"x\",\"questions\":{\"q\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}}"
+    let .Ok(request) = decode_request(request_text) else {
+        assert false
+        return
+    }
+    let wrong_legend = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"score\",\"score\":1.0,\"confidence\":0.9,\"legend\":{\"0\":\"low\",\"1\":\"wrong\"},\"probabilities\":{\"0\":0.0,\"1\":1.0}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(wrong_legend, request).is_err()
+
+    let wrong_keys = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"score\",\"score\":1.0,\"confidence\":0.9,\"legend\":{\"0\":\"low\",\"1\":\"high\"},\"probabilities\":{\"0\":0.0,\"2\":1.0}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(wrong_keys, request).is_err()
+}
+
+test "oversized bodies deep values and question counts are rejected" {
+    match decode_request("012345678901234567890123456789012345678901234567890123456789") {
+        .Err(.MalformedJson) => (),
+        _ => assert false,
+    }
+    let big = "x"
+    while big.len() < 1048577 {
+        big = "${big}${big}"
+    }
+    match decode_request(big) {
+        .Err(.BodyTooLarge { .. }) => (),
+        _ => assert false,
+    }
+
+    let nested = "0"
+    let depth: u64 = 0
+    while depth < 40 {
+        nested = "[${nested}]"
+        depth += 1
+    }
+    assert decode_request("{\"state\":${nested},\"questions\":{\"a\":{\"type\":\"noul\"}}}").is_err()
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("state")
+    writer.str("x")
+    writer.key("questions")
+    writer.begin_object()
+    let index: u64 = 0
+    while index < 256 {
+        writer.key("q${index}")
+        writer.begin_object()
+        writer.key("type")
+        writer.str("noul")
+        writer.end_object()
+        index += 1
+    }
+    writer.end_object()
+    writer.end_object()
+    match decode_request(writer.finish()) {
+        .Err(.TooManyQuestions { .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "non-finite and out-of-range numbers fail closed" {
+    let request_text = "{\"state\":\"x\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    let .Ok(request) = decode_request(request_text) else {
+        assert false
+        return
+    }
+    let out_of_range = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":1.5}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(out_of_range, request).is_err()
+    let non_finite = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":1e999}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert decode_response(non_finite, request).is_err()
+    let negative_confidence = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":{\"input_tokens\":-1,\"output_tokens\":1}}"
+    assert decode_response(negative_confidence, request).is_err()
+    assert decode_request("{\"state\":\"x\",\"questions\":{\"q\":{\"type\":\"noul\",\"criteria\":{\"true\":1e999}}}}").is_err()
+}
+
+test "api error envelopes decode bounded detail and validation items" {
+    provide { std.sys.SystemFs } {
+        let .Some(text) = read_fixture("fixtures/system_one/official/error-validation.json") else {
+            assert false
+            return
+        }
+        let .Ok(error) = decode_api_error(422, text) else {
+            assert false
+            return
+        }
+        assert error.status == 422
+        assert error.validation.len() == 2
+        let .Some(first) = error.validation.get_view(0) else {
+            assert false
+            return
+        }
+        assert first.location == "body.state"
+        assert first.kind == "missing"
+
+        let .Some(bad_request_text) = read_fixture("fixtures/system_one/official/error-bad-request.json") else {
+            assert false
+            return
+        }
+        let .Ok(bad_request) = decode_api_error(400, bad_request_text) else {
+            assert false
+            return
+        }
+        assert bad_request.detail_text == "Model name is not available for this account"
+        assert bad_request.validation.is_empty()
+
+        let long_message = "y"
+        while long_message.len() < 600 {
+            long_message = "${long_message}${long_message}"
+        }
+        let .Ok(bounded) = decode_api_error(400, "{\"detail\":\"${long_message}\"}") else {
+            assert false
+            return
+        }
+        assert bounded.detail_text.ends_with("...")
+        assert bounded.detail_text.len() <= 259
+    }
+}
+
+test "canonical identity separates state model and asset bytes" {
+    let base_text = "{\"model\":\"m\",\"state\":\"a\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    let state_changed = "{\"model\":\"m\",\"state\":\"b\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    let model_changed = "{\"model\":\"n\",\"state\":\"a\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    let .Ok(base) = decode_request(base_text) else {
+        assert false
+        return
+    }
+    let .Ok(other_state) = decode_request(state_changed) else {
+        assert false
+        return
+    }
+    let .Ok(other_model) = decode_request(model_changed) else {
+        assert false
+        return
+    }
+    let .Ok(base_again) = decode_request(base_text) else {
+        assert false
+        return
+    }
+    let .Ok(base_id) = canonical_request_identity(base) else {
+        assert false
+        return
+    }
+    let .Ok(state_id) = canonical_request_identity(other_state) else {
+        assert false
+        return
+    }
+    let .Ok(model_id) = canonical_request_identity(other_model) else {
+        assert false
+        return
+    }
+    let .Ok(base_again_id) = canonical_request_identity(base_again) else {
+        assert false
+        return
+    }
+    assert base_id == base_again_id
+    assert base_id != state_id
+    assert base_id != model_id
+
+    let asset_one = "{\"model\":\"m\",\"state\":\"photo\",\"questions\":{\"q\":{\"type\":\"box\",\"instructions\":\"Find\"}},\"assets\":{\"photo\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"AAAA\"}}}"
+    let asset_two = "{\"model\":\"m\",\"state\":\"photo\",\"questions\":{\"q\":{\"type\":\"box\",\"instructions\":\"Find\"}},\"assets\":{\"photo\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"AAAB\"}}}"
+    let .Ok(one) = decode_request(asset_one) else {
+        assert false
+        return
+    }
+    let .Ok(two) = decode_request(asset_two) else {
+        assert false
+        return
+    }
+    let .Ok(one_id) = canonical_request_identity(one) else {
+        assert false
+        return
+    }
+    let .Ok(two_id) = canonical_request_identity(two) else {
+        assert false
+        return
+    }
+    assert one_id != two_id
+}
+
+test "assets validate format and base64 and reject multipart parts" {
+    let bad_format = "{\"model\":\"m\",\"state\":\"photo\",\"questions\":{\"q\":{\"type\":\"box\",\"instructions\":\"Find\"}},\"assets\":{\"photo\":{\"type\":\"image\",\"format\":\"gif\",\"data_base64\":\"AAAA\"}}}"
+    assert decode_request(bad_format).is_err()
+
+    let multipart = "{\"model\":\"m\",\"state\":\"photo\",\"questions\":{\"q\":{\"type\":\"box\",\"instructions\":\"Find\"}},\"assets\":{\"photo\":{\"type\":\"image\",\"format\":\"png\",\"part\":\"photo-part\"}}}"
+    match decode_request(multipart) {
+        .Err(.UnsupportedAssetPart { .. }) => (),
+        _ => assert false,
+    }
+
+    let bad_base64 = "{\"model\":\"m\",\"state\":\"photo\",\"questions\":{\"q\":{\"type\":\"box\",\"instructions\":\"Find\"}},\"assets\":{\"photo\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"not base64!!\"}}}"
+    match decode_request(bad_base64) {
+        .Err(.InvalidAsset { .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "normalization fails closed on malformed distributions" {
+    let request_text = "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":{\"a\":\"A\",\"b\":\"B\"}}}}"
+    let .Ok(request) = decode_request(request_text) else {
+        assert false
+        return
+    }
+    let .Some(question) = find_question(request, "q") else {
+        assert false
+        return
+    }
+
+    let unnormalized = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9,\"probabilities\":{\"a\":0.5,\"b\":0.4}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let .Ok(response) = decode_response(unnormalized, request) else {
+        assert false
+        return
+    }
+    let .Some(answer) = response.answers.get_view(0) else {
+        assert false
+        return
+    }
+    assert normalize_answer(question, answer.to_owned()).is_err()
+
+    let not_most_likely = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9,\"probabilities\":{\"a\":0.4,\"b\":0.6}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let .Ok(off_response) = decode_response(not_most_likely, request) else {
+        assert false
+        return
+    }
+    let .Some(off_answer) = off_response.answers.get_view(0) else {
+        assert false
+        return
+    }
+    assert normalize_answer(question, off_answer.to_owned()).is_err()
+
+    let noul_text = "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\"}}}"
+    let .Ok(noul_request) = decode_request(noul_text) else {
+        assert false
+        return
+    }
+    let .Some(noul_question) = find_question(noul_request, "q") else {
+        assert false
+        return
+    }
+    let noul_response_text = "{\"model\":\"m\",\"answers\":{\"q\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let .Ok(noul_response) = decode_response(noul_response_text, noul_request) else {
+        assert false
+        return
+    }
+    let .Some(noul_answer) = noul_response.answers.get_view(0) else {
+        assert false
+        return
+    }
+    match normalize_answer(noul_question, noul_answer.to_owned()) {
+        .Ok(.Noul(result)) => assert result.value == 0.5,
+        _ => assert false,
+    }
+}
+
+test "api status classification separates auth rate limit server and client failures" {
+    assert classify_api_status(401) == .Some(.Authentication)
+    assert classify_api_status(403) == .Some(.Authentication)
+    assert classify_api_status(429) == .Some(.RateLimit)
+    assert classify_api_status(500) == .Some(.Server)
+    assert classify_api_status(503) == .Some(.Server)
+    assert classify_api_status(400) == .Some(.ClientRequest)
+    assert classify_api_status(422) == .Some(.ClientRequest)
+    assert classify_api_status(200) == .None
+}
+
+test "model discovery decodes documented metadata and rejects missing fields" {
+    provide { std.sys.SystemFs } {
+        let .Some(text) = read_fixture("fixtures/system_one/official/models.json") else {
+            assert false
+            return
+        }
+        let .Ok(cards) = decode_models_response(text) else {
+            assert false
+            return
+        }
+        assert cards.len() == 1
+        let .Some(card) = cards.get_view(0) else {
+            assert false
+            return
+        }
+        assert card.name == "jev-latest"
+        assert card.release_date == "2026-09-15"
+    }
+    assert decode_models_response("{\"models\":[{\"name\":\"m\"}]}").is_err()
+    assert decode_models_response("{\"models\":[{\"name\":\"m\",\"description\":\"d\",\"release_date\":\"2026-01-01\",\"extra\":1}]}").is_err()
+    assert decode_models_response("{\"models\":\"nope\"}").is_err()
+    assert decode_models_response("{}").is_err()
+}
+
+test "model selection never substitutes and query mismatch fails closed" {
+    assert model_selection_matches(.Some("jev-latest"), .Some("jev-latest")).is_ok()
+    assert model_selection_matches(.Some("jev-latest"), .None).is_ok()
+    assert model_selection_matches(.None, .Some("jev-latest")).is_ok()
+    assert model_selection_matches(.Some("jev-latest"), .Some("jev-preview")).is_err()
+    assert model_selection_matches(.None, .None).is_ok()
+}

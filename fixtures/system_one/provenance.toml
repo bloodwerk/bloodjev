@@ -1,0 +1,60 @@
+# Fixture provenance for BloodJev 0.2.0 (BJ-012 codec, BJ-014 fixture provider).
+#
+# kind values:
+#   official_example - values transcribed from the pinned official schema examples
+#   synthetic        - authored for BloodJev tests; NOT actual model output
+#   captured_live    - captured from a live API call (none included in 0.2.0)
+#
+# No captured live responses are included in this release. Synthetic responses
+# must never be presented as genuine model output.
+
+[provenance]
+schema_version = 1
+spec = "https://api.typesafe.ai/openapi.json (info.version 0.2.0)"
+retrieved = "2026-12-30"
+spec_sha256 = "9effe21f1d0faf71176670bed554232678652a0332784f136649619dc989d917"
+
+[case.noul]
+kind = "official_example"
+source = "OpenAPI 0.2.0 SystemOneRequest/SystemOneResponse example 'noul'"
+request = "official/noul/request.json"
+response = "official/noul/response.json"
+
+[case.choice]
+kind = "official_example"
+source = "OpenAPI 0.2.0 SystemOneRequest/SystemOneResponse example 'choice'"
+request = "official/choice/request.json"
+response = "official/choice/response.json"
+
+[case.score]
+kind = "official_example"
+source = "OpenAPI 0.2.0 SystemOneRequest/SystemOneResponse example 'score'"
+request = "official/score/request.json"
+response = "official/score/response.json"
+
+[case.box]
+kind = "official_example"
+source = "OpenAPI 0.2.0 SystemOneRequest/SystemOneResponse example 'box'"
+request = "official/box/request.json"
+response = "official/box/response.json"
+
+[case.error-validation]
+kind = "official_example"
+source = "OpenAPI 0.2.0 HTTPValidationError example values (loc/msg/type)"
+response = "official/error-validation.json"
+
+[case.error-bad-request]
+kind = "synthetic"
+source = "Shape from OpenAPI 0.2.0 HTTPBadRequestError; message value synthetic"
+response = "official/error-bad-request.json"
+
+[case.models]
+kind = "official_example"
+source = "OpenAPI 0.2.0 ModelMetadataList example values"
+response = "official/models.json"
+
+[case.mixed]
+kind = "synthetic"
+source = "Authored for BloodJev tests; responses are synthetic, not model output"
+request = "synthetic/mixed-request.json"
+response = "synthetic/mixed-response.json"

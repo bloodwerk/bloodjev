@@ -1,0 +1,26 @@
+{
+  "model": "jev-latest",
+  "answers": {
+    "billing": {
+      "type": "noul",
+      "noul": 0.98
+    },
+    "tone": {
+      "type": "choice",
+      "choice": "angry",
+      "confidence": 0.72,
+      "probabilities": {"angry": 0.7, "calm": 0.3}
+    },
+    "urgency": {
+      "type": "score",
+      "score": 0.6,
+      "confidence": 0.5,
+      "legend": {"0": "Can wait", "1": ["nested", "level"]},
+      "probabilities": {"0": 0.4, "1": 0.6}
+    }
+  },
+  "usage": {
+    "input_tokens": 42,
+    "output_tokens": 7
+  }
+}

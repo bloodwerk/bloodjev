@@ -38,6 +38,16 @@ fn check_capabilities(capabilities: ProviderCapabilities, decision: DecisionCont
                 return .Err(.ScoreLimitExceeded { maximum: capabilities.max_score_levels })
             }
         },
+        .Box => {
+            if !capabilities.box {
+                return .Err(.UnsupportedPrimitive { primitive: .Box })
+            }
+        },
+        .Bundle => {
+            for child in decision.children {
+                check_capabilities(capabilities, child)?
+            }
+        },
     }
     .Ok(())
 }
@@ -47,6 +57,7 @@ fn response_matches(kind: PrimitiveKind, judgment: Judgment) -> bool {
         .Noul(_) => kind == .Noul,
         .Choice(_) => kind == .Choice,
         .Score(_) => kind == .Score,
+        .Box(_) => kind == .Box,
     }
 }
 
@@ -83,6 +94,7 @@ test "fake execution makes one call and never retries a provider failure" {
         noul: true,
         choice: true,
         score: true,
+        box: true,
         max_choice_options: 255,
         max_score_levels: 10,
     }
@@ -117,6 +129,7 @@ test "fake capability rejection happens before any call" {
         noul: true,
         choice: false,
         score: false,
+        box: false,
         max_choice_options: 1,
         max_score_levels: 0,
     }
@@ -132,6 +145,7 @@ test "offline compilation does not call a fake provider" {
         noul: true,
         choice: true,
         score: true,
+        box: true,
         max_choice_options: 255,
         max_score_levels: 10,
     }
@@ -156,6 +170,7 @@ test "fake provider response kind mismatch is one failed call" {
         noul: true,
         choice: true,
         score: true,
+        box: true,
         max_choice_options: 255,
         max_score_levels: 10,
     }
@@ -175,6 +190,7 @@ test "fake execution supports Choice and Score responses" {
         noul: true,
         choice: true,
         score: true,
+        box: true,
         max_choice_options: 2,
         max_score_levels: 2,
     }
@@ -240,6 +256,7 @@ test "fake rejects Choice and Score capability limits before calls" {
         noul: false,
         choice: true,
         score: false,
+        box: false,
         max_choice_options: 1,
         max_score_levels: 0,
     }
@@ -262,6 +279,7 @@ test "fake rejects Choice and Score capability limits before calls" {
         noul: false,
         choice: false,
         score: true,
+        box: true,
         max_choice_options: 0,
         max_score_levels: 2,
     }
@@ -270,4 +288,374 @@ test "fake rejects Choice and Score capability limits before calls" {
     let score_execution = execute_fake(move score_provider, score_decision)
     assert score_execution.call_count == 0
     assert score_execution.result.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Wire evaluation: one request, one decoded response, normalized judgments.
+// Shared by fixture execution and the gated live boundary.
+// ---------------------------------------------------------------------------
+
+pub struct NamedJudgment {
+    pub name: str
+    pub judgment: Judgment
+}
+
+pub struct Evaluation {
+    pub provenance: str
+    pub call_count: u64
+    pub model: str
+    pub usage: WireUsage
+    pub judgments: Vec<NamedJudgment>
+}
+
+pub enum EvaluationError {
+    Transport(TransportFailure),
+    Fixture(FixtureError),
+    Api { status: u64, detail: str },
+    Wire(WireError),
+    Normalization(JudgmentError),
+}
+
+pub fn evaluate_wire(
+    request: SystemOneRequest,
+    response_text: str,
+    provenance: str,
+    call_count: u64,
+) -> Result<Evaluation, EvaluationError> {
+    let response = match decode_response(response_text, request) {
+        .Ok(response) => response,
+        .Err(error) => return .Err(.Wire(error)),
+    }
+    let judgments: Vec<NamedJudgment> = []
+    for question in request.questions {
+        let found: Option<WireAnswer> = .None
+        for answer in response.answers {
+            if answer.name == question.name {
+                found = .Some(answer.clone())
+            }
+        }
+        let .Some(answer) = found else {
+            return .Err(.Wire(.MissingResult { question: question.name.clone() }))
+        }
+        let judgment = match normalize_answer(question, answer) {
+            .Ok(judgment) => judgment,
+            .Err(error) => return .Err(.Normalization(error)),
+        }
+        judgments.push(NamedJudgment { name: question.name.clone(), judgment })
+    }
+    .Ok(Evaluation {
+        provenance: provenance.clone(),
+        call_count,
+        model: response.model,
+        usage: response.usage,
+        judgments,
+    })
+}
+
+pub fn evaluation_find(evaluation: Evaluation, name: str) -> Option<Judgment> {
+    for named in evaluation.judgments {
+        if named.name == name {
+            return .Some(named.judgment.clone())
+        }
+    }
+    .None
+}
+
+fn content_json(content: Content) -> Result<std.json.Value, WireError> {
+    let converted = content_to_value(content) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    match converted {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err(.MalformedJson),
+    }
+}
+
+fn wire_kind(kind: PrimitiveKind) -> Result<WireKind, WireError> {
+    match kind {
+        .Noul => .Ok(.Noul),
+        .Choice => .Ok(.Choice),
+        .Score => .Ok(.Score),
+        .Box => .Ok(.Box),
+        .Bundle => .Err(.InvalidField { field: "type" }),
+    }
+}
+
+fn question_from_decision(decision: DecisionContract) -> Result<WireQuestion, WireError> {
+    let instructions: Option<std.json.Value> = if decision.question is .Null {
+        .None
+    } else {
+        .Some(content_json(decision.question)?)
+    }
+    let criteria: WireCriteria = match decision.kind {
+        .Noul => {
+            let true_value: Option<std.json.Value> = match decision.true_value {
+                .Some(content) => .Some(content_json(content)?),
+                .None => .None,
+            }
+            let false_value: Option<std.json.Value> = match decision.false_value {
+                .Some(content) => .Some(content_json(content)?),
+                .None => .None,
+            }
+            if true_value is .None && false_value is .None {
+                .None
+            } else {
+                .Noul { true_value, false_value }
+            }
+        },
+        .Choice => {
+            let entries: Vec<WireChoiceEntry> = []
+            for option in decision.options {
+                entries.push(WireChoiceEntry {
+                    label: option.label.clone(),
+                    description: content_json(option.description)?,
+                })
+            }
+            .Choice { entries }
+        },
+        .Score => {
+            let levels: Vec<std.json.Value> = []
+            for level in decision.levels {
+                levels.push(content_json(level)?)
+            }
+            .Score { levels }
+        },
+        .Box => .None,
+        .Bundle => return .Err(.InvalidField { field: "questions" }),
+    }
+    .Ok(WireQuestion {
+        name: decision.name.clone(),
+        kind: wire_kind(decision.kind)?,
+        instructions,
+        criteria,
+    })
+}
+
+// One decision (primitive or bundle) maps to exactly one wire request.
+pub fn build_request(
+    move decision: DecisionContract,
+    move state: std.json.Value,
+    move model: Option<str>,
+) -> Result<SystemOneRequest, WireError> {
+    let questions: Vec<WireQuestion> = []
+    if decision.kind is .Bundle {
+        for child in decision.children {
+            questions.push(question_from_decision(child)?)
+        }
+    } else {
+        questions.push(question_from_decision(decision)?)
+    }
+    let effective_model: Option<str> = if model is .Some(_) {
+        model
+    } else {
+        decision.model.clone()
+    }
+    SystemOneRequest.new(effective_model, state, questions, [], false)
+}
+
+test "mixed bundle evaluates through one request with atomic policy rejection" {
+    let text = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\n\n[decision.triage.questions.safety]\ntype = 'noul'\nquestion = 'Is the action safe?'\n\n[decision.triage.questions.risk]\ntype = 'choice'\nquestion = 'Risk level?'\n\n[decision.triage.questions.risk.options]\nlow = 'Low risk'\nhigh = 'High risk'\n\n[decision.triage.questions.impact]\ntype = 'score'\nquestion = 'Impact?'\nlevels = ['minor', 'major']\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let state: std.json.Value = std.json.decode("{\"msg\":\"do it\"}") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let .Ok(request) = build_request(decision.to_owned(), state, .None) else {
+        assert false
+        return
+    }
+    assert request.questions.len() == 3
+
+    let response_text = "{\"model\":\"m\",\"answers\":{\"safety\":{\"type\":\"noul\",\"noul\":0.9},\"risk\":{\"type\":\"choice\",\"choice\":\"low\",\"confidence\":0.8,\"probabilities\":{\"low\":0.8,\"high\":0.2}},\"impact\":{\"type\":\"score\",\"score\":0.3,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}"
+    let .Ok(identity) = canonical_request_identity(request) else {
+        assert false
+        return
+    }
+    let cases: Vec<FixtureCase> = []
+    cases.push(FixtureCase { name: "triage", provenance: "synthetic", request_text: "", response_text, identity })
+    let provider = FixtureProvider.new(FixtureSet { cases })
+    let (provider, outcome) = fixture_evaluate(move provider, request)
+    assert provider.calls == 1
+    let .Ok(evaluation) = outcome else {
+        assert false
+        return
+    }
+    assert evaluation.call_count == 1
+    assert evaluation.judgments.len() == 3
+    match evaluation_find(evaluation, "safety") {
+        .Some(.Noul(result)) => assert result.value == 0.9,
+        _ => assert false,
+    }
+
+    // Atomic rejection: one bound child below threshold rejects the bundle and
+    // exposes diagnostics only.
+    let judgments = evaluation.judgments
+    let rejecting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.95 }
+    let bindings: Vec<PolicyBinding> = []
+    bindings.push(PolicyBinding { name: "safety", policy: rejecting })
+    match evaluate_bundle_policy(judgments, bindings) {
+        .Ok(.Rejected(diagnostics)) => {
+            assert diagnostics.len() == 3
+            let .Some(first) = diagnostics.get_view(2) else {
+                assert false
+                return
+            }
+            assert first.name == "safety"
+            match first.status {
+                .Rejected(.ProbabilityBelowMinimum) => (),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Accepting threshold returns every named judgment.
+    let accepting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let accept_bindings: Vec<PolicyBinding> = []
+    accept_bindings.push(PolicyBinding { name: "safety", policy: accepting })
+    match evaluate_bundle_policy(judgments, accept_bindings) {
+        .Ok(.Accepted(accepted)) => assert accepted.len() == 3,
+        _ => assert false,
+    }
+
+    // A missing child result fails closed before any dispatch.
+    let incomplete = "{\"model\":\"m\",\"answers\":{\"safety\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    match evaluate_wire(request, incomplete, "fixture/triage/synthetic", 1) {
+        .Err(.Wire(_)) => (),
+        _ => assert false,
+    }
+}
+
+test "bundle question order does not change canonical request identity" {
+    let first_text = "[decision.triage]\ntype = 'bundle'\n\n[decision.triage.questions.a]\ntype = 'noul'\nquestion = 'A'\n\n[decision.triage.questions.b]\ntype = 'noul'\nquestion = 'B'\n"
+    let second_text = "[decision.triage]\ntype = 'bundle'\n\n[decision.triage.questions.b]\ntype = 'noul'\nquestion = 'B'\n\n[decision.triage.questions.a]\ntype = 'noul'\nquestion = 'A'\n"
+    let .Ok(first_compiled) = compile_contract(first_text) else {
+        assert false
+        return
+    }
+    let .Ok(second_compiled) = compile_contract(second_text) else {
+        assert false
+        return
+    }
+    let .Some(first_decision) = first_compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(second_decision) = second_compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let first_state: std.json.Value = std.json.decode("\"s\"") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let second_state: std.json.Value = std.json.decode("\"s\"") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let .Ok(first_request) = build_request(first_decision.to_owned(), first_state, .None) else {
+        assert false
+        return
+    }
+    let .Ok(second_request) = build_request(second_decision.to_owned(), second_state, .None) else {
+        assert false
+        return
+    }
+    let .Ok(first_id) = canonical_request_identity(first_request) else {
+        assert false
+        return
+    }
+    let .Ok(second_id) = canonical_request_identity(second_request) else {
+        assert false
+        return
+    }
+    assert first_id == second_id
+}
+
+test "mixed bundle with a box child evaluates through one request" {
+    let text = "[decision.inspect]\ntype = 'bundle'\n\n[decision.inspect.questions.found]\ntype = 'noul'\nquestion = 'Is the part visible?'\n\n[decision.inspect.questions.locate]\ntype = 'box'\nquestion = 'Locate the part.'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let state: std.json.Value = std.json.decode("\"photo\"") catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let .Ok(request) = build_request(decision.to_owned(), state, .None) else {
+        assert false
+        return
+    }
+    assert request.questions.len() == 2
+    let response_text = "{\"model\":\"m\",\"answers\":{\"found\":{\"type\":\"noul\",\"noul\":0.9},\"locate\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.66,\"left\":0.19,\"right\":0.68},\"confidence\":0.8}},\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}"
+    let .Ok(identity) = canonical_request_identity(request) else {
+        assert false
+        return
+    }
+    let cases: Vec<FixtureCase> = []
+    cases.push(FixtureCase { name: "inspect", provenance: "synthetic", request_text: "", response_text, identity })
+    let provider = FixtureProvider.new(FixtureSet { cases })
+    let (provider, outcome) = fixture_evaluate(move provider, request)
+    assert provider.calls == 1
+    let .Ok(evaluation) = outcome else {
+        assert false
+        return
+    }
+    assert evaluation.judgments.len() == 2
+    match evaluation_find(evaluation, "locate") {
+        .Some(.Box(result)) => {
+            assert result.top == 0.2
+            assert result.bottom == 0.66
+            assert result.left == 0.19
+            assert result.right == 0.68
+            assert result.confidence == .Some(0.8)
+        },
+        _ => assert false,
+    }
+}
+
+test "capability rejection precedes any inference call" {
+    let text = "[decision.inspect]\ntype = 'bundle'\n\n[decision.inspect.questions.found]\ntype = 'noul'\nquestion = 'Is the part visible?'\n\n[decision.inspect.questions.locate]\ntype = 'box'\nquestion = 'Locate the part.'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        assert false
+        return
+    }
+    let limited = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        box: false,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    match check_capabilities(limited, decision) {
+        .Err(.UnsupportedPrimitive { primitive }) => assert primitive is .Box,
+        _ => assert false,
+    }
+    let cases: Vec<FixtureCase> = []
+    let provider = FixtureProvider.new(FixtureSet { cases })
+    assert provider.calls == 0
 }

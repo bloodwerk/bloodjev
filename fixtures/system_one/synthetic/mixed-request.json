@@ -1,0 +1,27 @@
+{
+  "model": "jev-latest",
+  "state": {
+    "customer": {"name": "Zoe Mueller", "tier": "gold"},
+    "message": "Charged twice - please refund the \"extra\" charge",
+    "tags": ["billing", "refund", "deja vu"],
+    "amount": 12.5,
+    "note": null
+  },
+  "questions": {
+    "billing": {
+      "type": "noul",
+      "instructions": {"task": "Decide", "fields": ["message"]},
+      "criteria": {"true": "Billing related", "false": "Not billing"}
+    },
+    "tone": {
+      "type": "choice",
+      "instructions": "What is the tone?",
+      "criteria": {"angry": {"weight": 2}, "calm": "Neutral"}
+    },
+    "urgency": {
+      "type": "score",
+      "instructions": "How urgent?",
+      "criteria": ["Can wait", ["nested", "level"]]
+    }
+  }
+}

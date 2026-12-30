@@ -102,6 +102,13 @@ pub fn apply_policy(policy: PolicyContract, move judgment: Judgment) -> Result<P
             let check = check_confidence(policy.threshold, .Some(result.confidence))?
             .Ok(make_outcome(.Score(result), check))
         },
+        .Box(result) => {
+            if policy.kind != .Confidence {
+                return .Err(.IncompatiblePolicy)
+            }
+            let check = check_confidence(policy.threshold, result.confidence)?
+            .Ok(make_outcome(.Box(result), check))
+        },
     }
 }
 
@@ -211,4 +218,123 @@ test "confidence policy applies to Choice and Score judgments" {
         return
     }
     assert score_outcome is .Accepted(_)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChildStatus {
+    Accepted,
+    Rejected(PolicyRejection),
+}
+
+pub struct ChildDiagnostic {
+    pub name: str
+    pub status: ChildStatus
+}
+
+pub enum BundleDisposition {
+    Accepted(Vec<NamedJudgment>),
+    Rejected(Vec<ChildDiagnostic>),
+}
+
+pub struct PolicyBinding {
+    pub name: str
+    pub policy: PolicyContract
+}
+
+pub fn find_policy_binding(bindings: Vec<PolicyBinding>, name: str) -> Option<PolicyContract> {
+    for binding in bindings {
+        if binding.name == name {
+            return .Some(binding.policy.clone())
+        }
+    }
+    .None
+}
+
+// Atomic bundle policy evaluation: any rejected child rejects the whole bundle.
+// The rejected outcome exposes per-child diagnostics only, never judgment values.
+pub fn evaluate_bundle_policy(judgments: Vec<NamedJudgment>, bindings: Vec<PolicyBinding>) -> Result<BundleDisposition, PolicyError> {
+    let accepted: Vec<NamedJudgment> = []
+    let diagnostics: Vec<ChildDiagnostic> = []
+    let all_accepted = true
+    for named in judgments {
+        let binding = find_policy_binding(bindings, named.name)
+        match binding {
+            .None => {
+                accepted.push(NamedJudgment { name: named.name.clone(), judgment: named.judgment.clone() })
+                diagnostics.push(ChildDiagnostic { name: named.name.clone(), status: .Accepted })
+            },
+            .Some(policy) => {
+                match apply_policy(policy, named.judgment.clone()) {
+                    .Err(error) => return .Err(error),
+                    .Ok(.Accepted(judgment)) => {
+                        accepted.push(NamedJudgment { name: named.name.clone(), judgment })
+                        diagnostics.push(ChildDiagnostic { name: named.name.clone(), status: .Accepted })
+                    },
+                    .Ok(.Rejected(reason)) => {
+                        all_accepted = false
+                        diagnostics.push(ChildDiagnostic { name: named.name.clone(), status: .Rejected(reason) })
+                    },
+                }
+            },
+        }
+    }
+    if all_accepted {
+        .Ok(.Accepted(accepted))
+    } else {
+        .Ok(.Rejected(diagnostics))
+    }
+}
+
+test "bundle policy is atomic and exposes only per-child diagnostics" {
+    let .Ok(passing) = NoulResult.new(0.9) else {
+        assert false
+        return
+    }
+    let .Ok(failing) = NoulResult.new(0.2) else {
+        assert false
+        return
+    }
+    let judgments: Vec<NamedJudgment> = []
+    judgments.push(NamedJudgment { name: "safe", judgment: .Noul(passing) })
+    judgments.push(NamedJudgment { name: "risk", judgment: .Noul(failing) })
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let bindings: Vec<PolicyBinding> = []
+    bindings.push(PolicyBinding { name: "safe", policy: policy.clone() })
+    bindings.push(PolicyBinding { name: "risk", policy })
+
+    match evaluate_bundle_policy(judgments, bindings) {
+        .Ok(.Rejected(diagnostics)) => {
+            assert diagnostics.len() == 2
+            let .Some(first) = diagnostics.get_view(0) else {
+                assert false
+                return
+            }
+            assert first.name == "safe"
+            assert first.status is .Accepted
+            let .Some(second) = diagnostics.get_view(1) else {
+                assert false
+                return
+            }
+            match second.status {
+                .Rejected(.ProbabilityBelowMinimum) => (),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let .Ok(high) = NoulResult.new(0.9) else {
+        assert false
+        return
+    }
+    let accepted_judgments: Vec<NamedJudgment> = []
+    accepted_judgments.push(NamedJudgment { name: "safe", judgment: .Noul(high) })
+    match evaluate_bundle_policy(accepted_judgments, bindings) {
+        .Ok(.Accepted(accepted)) => assert accepted.len() == 1,
+        _ => assert false,
+    }
+    match evaluate_bundle_policy(accepted_judgments, []) {
+        .Ok(.Accepted(accepted)) => assert accepted.len() == 1,
+        _ => assert false,
+    }
 }

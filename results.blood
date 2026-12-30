@@ -19,6 +19,8 @@ pub enum JudgmentError {
     IncompleteScoreDistribution,
     ScoreOutOfRange,
     ScoreMismatch,
+    UnsupportedAnswer,
+    InvalidBoxCoordinates,
 }
 
 pub struct ChoiceProbability {
@@ -59,6 +61,7 @@ pub enum Judgment {
     Noul(NoulResult),
     Choice(ChoiceResult),
     Score(ScoreResult),
+    Box(BoxResult),
 }
 
 fn validate_probability(value: f64) -> Result<(), JudgmentError> {
@@ -247,6 +250,40 @@ pub fn ScoreResult.new(
     .Ok(ScoreResult { value, confidence, probabilities, legend })
 }
 
+@derive(Copy)
+pub struct BoxResult {
+    top: f64
+    bottom: f64
+    left: f64
+    right: f64
+    confidence: Option<f64>
+}
+
+pub fn BoxResult.new(
+    top: f64,
+    bottom: f64,
+    left: f64,
+    right: f64,
+    confidence: Option<f64>,
+) -> Result<BoxResult, JudgmentError> {
+    if !std.f64.is_finite(top) || !std.f64.is_finite(bottom) || !std.f64.is_finite(left) || !std.f64.is_finite(right) {
+        return .Err(.NonFinite)
+    }
+    if top < 0.0 || top > 1.0 || bottom < 0.0 || bottom > 1.0 || left < 0.0 || left > 1.0 || right < 0.0 || right > 1.0 {
+        return .Err(.ProbabilityOutOfRange)
+    }
+    if top > bottom || left > right {
+        return .Err(.InvalidBoxCoordinates)
+    }
+    if confidence is .Some(observed) {
+        match validate_confidence(observed) {
+            .Ok(()) => (),
+            .Err(error) => return .Err(error),
+        }
+    }
+    .Ok(BoxResult { top, bottom, left, right, confidence })
+}
+
 test "noul result validates finite probability boundaries" {
     assert NoulResult.new(0.0).is_ok()
     assert NoulResult.new(-0.0).is_ok()
@@ -420,4 +457,15 @@ test "score value matches probability-weighted level position" {
     inconsistent_probabilities.push(ScoreProbability { index: 1, value: 0.1 })
     inconsistent_probabilities.push(ScoreProbability { index: 2, value: 0.8 })
     assert ScoreResult.new(1.6, 0.9, move inconsistent_probabilities, move inconsistent_legend).is_err()
+}
+
+test "box result validates normalized coordinates and nullable confidence" {
+    assert BoxResult.new(0.2, 0.66, 0.19, 0.68, .None).is_ok()
+    assert BoxResult.new(0.2, 0.66, 0.19, 0.68, .Some(0.9)).is_ok()
+    assert BoxResult.new(0.2, 0.2, 0.5, 0.5, .None).is_ok()
+    assert BoxResult.new(0.7, 0.66, 0.19, 0.68, .None).is_err()
+    assert BoxResult.new(0.2, 0.66, 0.7, 0.68, .None).is_err()
+    assert BoxResult.new(-0.1, 0.66, 0.19, 0.68, .None).is_err()
+    assert BoxResult.new(0.2, 0.66, 0.19, 0.68, .Some(1.5)).is_err()
+    assert BoxResult.new(0.2, std.f64.NAN, 0.19, 0.68, .None).is_err()
 }

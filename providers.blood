@@ -5,6 +5,7 @@ pub struct ProviderCapabilities {
     pub noul: bool
     pub choice: bool
     pub score: bool
+    pub box: bool
     pub max_choice_options: u64
     pub max_score_levels: u64
 }

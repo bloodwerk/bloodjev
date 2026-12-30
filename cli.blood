@@ -225,6 +225,13 @@ fn fake_judgment(decision: DecisionContract) -> Result<Judgment, ExecutionError>
             }
             .Ok(.Score(result))
         },
+        .Box => {
+            let .Ok(result) = BoxResult.new(0.25, 0.75, 0.25, 0.75, .None) else {
+                return .Err(.InvalidFakeResult)
+            }
+            .Ok(.Box(result))
+        },
+        .Bundle => .Err(.InvalidFakeResult),
     }
 }
 
@@ -266,6 +273,26 @@ fn json_judgment(mut writer: std.json.Writer, judgment: Judgment)  {
                 writer.f64(probability.value)
             }
             writer.end_object()
+        },
+        .Box(result) => {
+            writer.key("type")
+            writer.str("box")
+            writer.key("value")
+            writer.begin_object()
+            writer.key("top")
+            writer.f64(result.top)
+            writer.key("bottom")
+            writer.f64(result.bottom)
+            writer.key("left")
+            writer.f64(result.left)
+            writer.key("right")
+            writer.f64(result.right)
+            writer.end_object()
+            writer.key("confidence")
+            match result.confidence {
+                .Some(value) => writer.f64(value),
+                .None => writer.null(),
+            }
         },
     }
     writer.end_object()
@@ -341,6 +368,7 @@ fn run_decide(compiled: CompiledContract, name: str) -> CliOutput {
         noul: true,
         choice: true,
         score: true,
+        box: true,
         max_choice_options: 255,
         max_score_levels: 10,
     }
