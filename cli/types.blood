@@ -1,0 +1,73 @@
+namespace bloodjev
+@derive(Copy, Eq, Show)
+enum CliAction {
+    Validate,
+    Compile,
+    ProviderInfo,
+    Decide,
+    Replay,
+    Demo,
+    Init,
+    AuthLogin,
+    AuthStatus,
+    AuthTest,
+    AuthLogout,
+    ConfigShow,
+    ConfigPath,
+    ProfileList,
+    ProfileCreate,
+    ProfileUse,
+    ProfileRemove,
+    Doctor,
+    ModelsList,
+    Ask,
+    Classify,
+    Score,
+    Locate,
+    DemoList,
+    DemoRun,
+    Help,
+}
+
+@derive(Copy, Eq, Show)
+enum CliInputError {
+    Io,
+    InvalidUtf8,
+    TooLarge,
+}
+
+struct CliRequest {
+    action: CliAction
+    path: Option<str>
+    decision_name: Option<str>
+    provider: Option<str>
+    state_path: Option<str>
+    model: Option<str>
+    fixtures: Option<str>
+    record_path: Option<str>
+    case_name: Option<str>
+    contract_path: Option<str>
+    question: Option<str>
+    context_text: Option<str>
+    input_path: Option<str>
+    image_path: Option<str>
+    dir_path: Option<str>
+    profile_name: Option<str>
+    item_name: Option<str>
+    choices: Vec<str>
+    use_stdin: bool
+    live: bool
+    json_out: bool
+}
+
+pub struct CliInputs {
+    pub primary: str
+    pub primary_path: Option<str>
+    pub state_text: Option<str>
+    pub contract_text: Option<str>
+}
+pub struct CliOutput {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}

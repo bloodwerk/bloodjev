@@ -1,0 +1,5 @@
+namespace bloodjev
+
+// The BJ3-006 facade tests run inline at the end of `src/client.blood`, next to
+// the implementation (the same pattern `src/engine.blood` uses); this file
+// carries the test-suite marker only.

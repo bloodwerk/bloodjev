@@ -1,0 +1,2 @@
+question: Locate the connector.
+asset: scene.png (local PNG, validated before upload)

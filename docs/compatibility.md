@@ -59,13 +59,13 @@ Package availability and capability declarations do not verify certificate check
 - PyJev license: `/tmp/bloodjev-pyjev-reference/LICENSE`, Apache License 2.0. `/tmp/bloodjev-pyjev-reference/pyproject.toml` declares `license = "Apache-2.0"`.
 - PyJev source inspected: `pyjev/decisions.py`, `pyjev/compile.py`, `pyjev/identity.py`, `pyjev/pipeline.py`, `pyjev/policy.py`, `pyjev/results.py`, `pyjev/recording.py`, `pyjev/cli.py`, `pyjev/providers/base.py`, `pyjev/providers/capabilities.py`, `pyjev/providers/profiles.py`, `pyjev/providers/typesafe.py`, and `pyjev/providers/system_one.py`.
 - Relevant tests inspected: `tests/test_compile.py`, `tests/test_decisions.py`, `tests/test_policy.py`, `tests/test_schema2_config.py`, `tests/test_recording_jsonl.py`, and `tests/test_v020_compatibility.py`.
-- BJ-001 inspected PyJev source without copying code or fixtures. BJ-004 tests now include the legacy fingerprint fixture from `tests/test_v020_compatibility.py` at the pinned commit, with attribution in `contracts.blood`; no implementation code was copied. Preserve the existing BloodJev license and re-evaluate NOTICE requirements before adapting upstream implementation.
+- BJ-001 inspected PyJev source without copying code or fixtures. BJ-004 tests now include the legacy fingerprint fixture from `tests/test_v020_compatibility.py` at the pinned commit, with attribution in `src/contracts/parser.blood`; no implementation code was copied. Preserve the existing BloodJev license and re-evaluate NOTICE requirements before adapting upstream implementation.
 
 The PyJev test command `python -m pytest -q` was attempted and could not run because this environment has no `pytest` module. This is not a passing upstream test result.
 
 ## BJ-004 implementation evidence
 
-`contracts.blood` parses and validates schema-1/2 contracts offline, builds typed contract values, and computes deterministic decision fingerprints. Exact checks recorded in Taskledger:
+`src/contracts/parser.blood` parses and validates schema-1/2 contracts; `src/contracts/types.blood` holds typed contract values; `src/contracts/fingerprint.blood` computes deterministic decision fingerprints. Exact checks recorded in Taskledger:
 
 - `blood check` (check-0095): passed.
 - `blood test --show-output` (check-0096): 21 passed, 0 failed.
@@ -77,7 +77,7 @@ The upstream PyJev test suite remains unrun because `pytest` is unavailable in t
 
 ## BJ-005 implementation evidence
 
-`policy.blood` applies validated policy declarations to normalized judgments. Inclusive confidence and probability comparisons are pure; rejected outcomes contain only a stable reason. Taskledger checks:
+`src/policy.blood` applies validated policy declarations to normalized judgments. Inclusive confidence and probability comparisons are pure; rejected outcomes contain only a stable reason. Taskledger checks:
 
 - `blood check` (check-0107): passed.
 - `blood test --show-output` (check-0108): 27 passed, 0 failed.
@@ -86,7 +86,7 @@ The upstream PyJev test suite remains unrun because `pytest` is unavailable in t
 
 ## BJ-006 implementation evidence
 
-`providers.blood` defines explicit fake-provider capabilities and deterministic responses; `engine.blood` checks primitive and size limits before execution and reports a per-execution call count. Tests cover Noul, Choice, and Score success, capability failures with zero calls, offline compilation with zero calls, provider failure without retry, and response-kind mismatch without substitution. Taskledger checks:
+`src/providers.blood` defines explicit fake-provider capabilities and deterministic responses; `src/engine.blood` checks primitive and size limits before execution and reports a per-execution call count. Tests cover Noul, Choice, and Score success, capability failures with zero calls, offline compilation with zero calls, provider failure without retry, and response-kind mismatch without substitution. Taskledger checks:
 
 - `blood check` (check-0129): passed.
 - `blood test --show-output` (check-0130): 33 passed, 0 failed.
@@ -96,7 +96,7 @@ The upstream PyJev test suite remains unrun because `pytest` is unavailable in t
 
 ## BJ-007 implementation evidence
 
-`cli.blood` is now the native executable entry point. The offline command set is `validate FILE|-`, `compile FILE|-`, `provider-info`, and `decide FILE|- --provider fake --decision NAME`. File input is explicit; `-` reads stdin. There is no automatic `.pyjev.toml` search or `PYJEV_CONFIG` precedence. Commands emit JSON on stdout; diagnostics go to stderr. Exit codes are 0 for success, 1 for I/O or fake execution failures, 2 for usage, contract, and capability errors, and 3 for policy rejection. Rejection JSON contains a reason but no judgment value. Live providers remain unavailable.
+`cli/main.blood` is now the native executable entry point. The offline command set is `validate FILE|-`, `compile FILE|-`, `provider-info`, and `decide FILE|- --provider fake --decision NAME`. File input is explicit; `-` reads stdin. There is no automatic `.pyjev.toml` search or `PYJEV_CONFIG` precedence. Commands emit JSON on stdout; diagnostics go to stderr. Exit codes are 0 for success, 1 for I/O or fake execution failures, 2 for usage, contract, and capability errors, and 3 for policy rejection. Rejection JSON contains a reason but no judgment value. Live providers remain unavailable.
 
 The fake CLI constructs deterministic Noul, Choice, and Score results. Choice probabilities are uniform and the first canonical label is selected; Score probabilities are uniform. Compilation sorts named declarations so JSON output is invariant to TOML table order.
 

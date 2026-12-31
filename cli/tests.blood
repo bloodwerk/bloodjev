@@ -1,0 +1,600 @@
+namespace bloodjev
+test "CLI validates and compiles offline as JSON" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    let contract = "[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\n"
+    let validated = run_cli(["validate", "-"], contract)
+    assert validated.exit_code == 0
+    assert validated.stdout.contains("\"valid\":true")
+    assert validated.stderr.is_empty()
+
+    let compiled = run_cli(["compile", "-"], contract)
+    assert compiled.exit_code == 0
+    assert compiled.stdout.contains("\"fingerprint\"")
+}
+    }
+
+test "CLI sends malformed contracts and argument errors to stderr" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    let malformed = run_cli(["validate", "-"], "[decision.answer\ntype = 'noul'\n")
+    assert malformed.exit_code == 2
+    assert malformed.stdout.is_empty()
+    assert malformed.stderr.contains("malformed TOML")
+
+    let invalid_args = run_cli(["decide", "-"], "")
+    assert invalid_args.exit_code == 2
+    assert invalid_args.stdout.is_empty()
+    assert invalid_args.stderr.contains("usage:")
+    }
+}
+
+test "CLI provider info exposes only local fake capabilities" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    let output = run_cli(["provider-info"], "")
+    assert output.exit_code == 0
+    assert output.stdout.contains("\"provider\":\"fake\"")
+    assert output.stdout.contains("\"max_score_levels\":10")
+    assert output.stderr.is_empty()
+    }
+}
+
+test "CLI fake decision rejection omits its actionable value" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    let contract = "[pyjev]\nschema = 2\n\n[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.6\n"
+    let output = run_cli(["decide", "-", "--provider", "fake", "--decision", "answer"], contract)
+    assert output.exit_code == 3
+    assert output.stdout.contains("\"status\":\"rejected\"")
+    assert output.stdout.contains("\"reason\":\"probability_below_minimum\"")
+    assert !output.stdout.contains("\"value\"")
+    assert output.stderr.is_empty()
+    }
+}
+
+test "CLI preserves a decision path with spaces and Unicode" {
+    let args = ["compile", "contracts/üser choice.toml"]
+    let path = cli_input_path(args)
+    assert path == .Some("contracts/üser choice.toml")
+}
+
+test "CLI decide with fixture provider emits provenance-labeled JSON" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let contract = "[pyjev]\nschema = 2\n\n[decision.billing]\ntype = 'noul'\nquestion = 'Is this message about billing?'\nmodel = 'jev-latest'\n"
+        let inputs = CliInputs {
+            primary: contract,
+            primary_path: .None,
+            state_text: .Some("\"I was charged twice for my subscription this month. Please refund the extra charge.\""),
+            contract_text: .None,
+        }
+        let output = run_cli_inputs(["decide", "-", "--provider", "fixture", "--decision", "billing"], inputs)
+        assert output.exit_code == 0
+        assert output.stdout.contains("\"provider\":\"fixture\"")
+        assert output.stdout.contains("fixture/noul/official_example")
+        assert output.stdout.contains("\"value\":0.98")
+        assert output.stderr.is_empty()
+    }
+}
+
+test "CLI decide separates fixture misses from blocked live provider" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let contract = "[pyjev]\nschema = 2\n\n[decision.billing]\ntype = 'noul'\nquestion = 'Is this message about billing?'\nmodel = 'jev-latest'\n"
+        let inputs = CliInputs {
+            primary: contract.clone(),
+            primary_path: .None,
+            state_text: .Some("\"a different message\""),
+            contract_text: .None,
+        }
+        let missed = run_cli_inputs(["decide", "-", "--provider", "fixture", "--decision", "billing"], inputs)
+        assert missed.exit_code == 1
+        assert missed.stdout.is_empty()
+
+        let live_inputs = CliInputs { primary: contract, primary_path: .None, state_text: .None, contract_text: .None }
+        let blocked = run_cli_inputs(["decide", "-", "--provider", "typesafe", "--decision", "billing"], live_inputs)
+        assert blocked.exit_code == 2
+        assert blocked.stderr.contains("security-gated")
+    }
+}
+
+test "CLI decide --record persists explicit opt-in evidence only" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = "artifacts/cli-record"
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let record_path = "${dir}/decide.records"
+        let empty = std.bytes.Bytes.new()
+        std.sys.Fs.write_atomic(record_path, empty.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let contract = "[pyjev]\nschema = 2\n\n[decision.billing]\ntype = 'noul'\nquestion = 'Is this message about billing?'\nmodel = 'jev-latest'\n"
+        let canary = "charged twice"
+        let inputs = CliInputs {
+            primary: contract.clone(),
+            primary_path: .None,
+            state_text: .Some("\"I was charged twice for my subscription this month. Please refund the extra charge.\""),
+            contract_text: .None,
+        }
+
+        // Without --record the record file stays untouched.
+        let plain = run_cli_inputs(["decide", "-", "--provider", "fixture", "--decision", "billing"], inputs)
+        assert plain.exit_code == 0
+        assert plain.stderr.is_empty()
+        let .Ok(before) = read_records(record_path) else {
+            assert false
+            return
+        }
+        assert before.is_empty()
+
+        // With --record the outcome is appended as evidence and one safe log
+        // line goes to stderr; stdout keeps exactly one JSON object.
+        let recorded_inputs = CliInputs {
+            primary: contract.clone(),
+            primary_path: .None,
+            state_text: .Some("\"I was charged twice for my subscription this month. Please refund the extra charge.\""),
+            contract_text: .None,
+        }
+        let recorded = run_cli_inputs(["decide", "-", "--provider", "fixture", "--decision", "billing", "--record", record_path.clone()], recorded_inputs)
+        assert recorded.exit_code == 0
+        assert recorded.stdout.contains("\"status\":\"accepted\"")
+        assert recorded.stderr.contains("\"operation\":\"decide\"")
+        assert recorded.stderr.contains("\"provider\":\"fixture\"")
+        let .Ok(records) = read_records(record_path) else {
+            assert false
+            return
+        }
+        assert records.len() == 1
+        let first = records[0]
+        assert first.status == "accepted"
+        assert first.model == .Some("jev-latest")
+        assert !first.contract_fingerprint.is_empty()
+        assert !first.request_identity.is_empty()
+        assert first.state_identity is .Some(_)
+        assert first.judgment_values.len() == 1
+        // The raw state never reaches the record: explicit recording stores
+        // judgment values, not input payloads or credentials.
+        assert first.state is .None
+        let raw = std.sys.Fs.read_text(record_path) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert !raw.contains(canary)
+
+        // A second recorded run appends instead of replacing.
+        let again_inputs = CliInputs {
+            primary: contract.clone(),
+            primary_path: .None,
+            state_text: .Some("\"I was charged twice for my subscription this month. Please refund the extra charge.\""),
+            contract_text: .None,
+        }
+        let again = run_cli_inputs(["decide", "-", "--provider", "fixture", "--decision", "billing", "--record", record_path.clone()], again_inputs)
+        assert again.exit_code == 0
+        let .Ok(records) = read_records(record_path) else {
+            assert false
+            return
+        }
+        assert records.len() == 2
+
+        // The legacy fake provider stays byte-compatible and refuses recording.
+        let fake_inputs = CliInputs { primary: contract, primary_path: .None, state_text: .None, contract_text: .None }
+        let fake = run_cli_inputs(["decide", "-", "--provider", "fake", "--decision", "billing", "--record", record_path.clone()], fake_inputs)
+        assert fake.exit_code == 2
+    }
+}
+
+test "CLI replay verifies contract identity and replays offline" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let contract = "[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\n"
+        let .Ok(compiled) = compile_contract(contract) else {
+            assert false
+            return
+        }
+        let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+            assert false
+            return
+        }
+        let .Ok(fingerprint) = decision_fingerprint(decision, compiled.contract.schema) else {
+            assert false
+            return
+        }
+        let kinds: Vec<str> = []
+        kinds.push("noul")
+        let input = RecordInput {
+            contract_fingerprint: fingerprint,
+            request_identity: "req-1",
+            state_identity: .None,
+            provider: "fixture",
+            model: .None,
+            provenance: "fixture/noul/synthetic",
+            decision: .Some("answer"),
+            status: "accepted",
+            reason: .None,
+            error_code: .None,
+            judgment_kinds: kinds,
+            judgment_values: [],
+            policy: .None,
+            usage: .None,
+        }
+        let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+            assert false
+            return
+        }
+        let inputs = CliInputs { primary: line.clone(), primary_path: .None, state_text: .None, contract_text: .Some(contract) }
+        let output = run_cli_inputs(["replay", "-", "--contract", "contract.toml"], inputs)
+        assert output.exit_code == 0
+        assert output.stdout.contains("\"status\":\"replayed\"")
+        assert output.stdout.contains("\"count\":1")
+
+        let bad_inputs = CliInputs { primary: line, primary_path: .None, state_text: .None, contract_text: .Some("[decision.answer]\ntype = 'noul'\nquestion = 'Changed'\n") }
+        let mismatch = run_cli_inputs(["replay", "-", "--contract", "contract.toml"], bad_inputs)
+        assert mismatch.exit_code == 2
+        assert mismatch.stdout.is_empty()
+    }
+}
+
+test "CLI demo dispatch reports unknown demos and unsupported providers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let inputs = CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None }
+        let unknown = run_cli_inputs(["demo", "not-a-demo", "--case", "safe-read", "--provider", "fixture"], inputs)
+        assert unknown.exit_code == 2
+        assert unknown.stderr.contains("unknown demo")
+        let wrong_provider = run_cli_inputs(["demo", "bloodguard", "--case", "safe-read", "--provider", "fake"], inputs)
+        assert wrong_provider.exit_code == 2
+        assert wrong_provider.stderr.contains("unsupported provider")
+    }
+}
+
+test "CLI refuses ambiguous stdin for contract and state" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let request = CliRequest {
+            action: .Decide,
+            path: .Some("-"),
+            decision_name: .Some("billing"),
+            provider: .Some("fixture"),
+            state_path: .Some("-"),
+            model: .None,
+            fixtures: .None,
+            record_path: .None,
+            case_name: .None,
+            contract_path: .None,
+            question: .None,
+            context_text: .None,
+            input_path: .None,
+            image_path: .None,
+            dir_path: .None,
+            profile_name: .None,
+            item_name: .None,
+            choices: [],
+            use_stdin: true,
+            live: false,
+            json_out: false,
+        }
+        match read_inputs(request) {
+            .Err(output) => {
+                assert output.exit_code == 2
+                assert output.stderr.contains("stdin")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "provider-info distinguishes protocol fixture and blocked live support" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let output = run_cli(["provider-info"], "")
+        assert output.exit_code == 0
+        assert output.stdout.contains("\"name\":\"fixture\"")
+        assert output.stdout.contains("\"name\":\"typesafe\"")
+        assert output.stdout.contains("\"status\":\"blocked\"")
+        assert output.stdout.contains("system-one-0.2.0")
+    }
+}
+
+fn cli_json_object(output: CliOutput) -> bool {
+    let value: std.json.Value = std.json.decode(output.stdout) catch {
+        std.json.Bad { .. } => return false,
+    }
+    value is .Object { .. }
+}
+
+test "CLI help documents flags, precedence, costs, limits and examples" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let help = run_cli(["help"], "")
+        assert help.exit_code == 0
+        assert help.stderr.is_empty()
+        assert help.stdout.contains("usage: bloodjev")
+        assert help.stdout.contains("--question")
+        assert help.stdout.contains("explicit live selection")
+        assert help.stdout.contains("explicit override > contract model > profile default")
+        assert help.stdout.contains("Live costs")
+        assert help.stdout.contains("4096 bytes")
+        assert help.stdout.contains("Exit codes")
+        assert help.stdout.contains("bloodjev classify --question")
+
+        let unknown = run_cli(["frobnicate"], "")
+        assert unknown.exit_code == 2
+        assert unknown.stdout.is_empty()
+        assert unknown.stderr.contains("usage:")
+    }
+}
+
+test "CLI ask renders one JSON object with ungated provenance" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let asked = run_cli(["ask", "--question", "Is this billing?", "--context", "My invoice is wrong."], "")
+        assert asked.exit_code == 0
+        assert asked.stderr.is_empty()
+        assert cli_json_object(asked)
+        assert asked.stdout.contains("\"status\":\"ungated\"")
+        assert asked.stdout.contains("\"provider\":\"fake\"")
+        assert asked.stdout.contains("\"provenance\":\"fake\"")
+        assert asked.stdout.contains("\"provider_calls\":1")
+        assert asked.stdout.contains("\"type\":\"noul\"")
+
+        let piped = run_cli(["ask", "--question", "Is this billing?"], "My invoice is wrong.")
+        assert piped.exit_code == 0
+        assert cli_json_object(piped)
+
+        let missing = run_cli(["ask", "--question", "Is this billing?"], "")
+        assert missing.exit_code == 2
+        assert missing.stdout.is_empty()
+        assert missing.stderr.contains("missing context input")
+    }
+}
+
+test "CLI quick commands refuse collisions, duplicates and ambiguous choices" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let collision = run_cli(["ask", "--question", "Q", "--context", "a", "--input", "f.txt"], "")
+        assert collision.exit_code == 2
+        assert collision.stdout.is_empty()
+
+        let stdin_collision = run_cli(["ask", "--question", "Q", "--context", "a", "--stdin"], "")
+        assert stdin_collision.exit_code == 2
+
+        let duplicate = run_cli(["ask", "--question", "Q", "--question", "R", "--context", "a"], "")
+        assert duplicate.exit_code == 2
+
+        let missing_value = run_cli(["ask", "--question"], "")
+        assert missing_value.exit_code == 2
+
+        let long_question = run_cli(["ask", "--question", "x", "--context", "c"], "")
+        assert long_question.exit_code == 0
+
+        let duplicate_choice = run_cli(["classify", "--question", "Q", "--choice", "a", "--choice", "a", "--context", "c"], "")
+        assert duplicate_choice.exit_code == 2
+
+        let ambiguous = run_cli(["classify", "--question", "Q", "--choices", "a,b", "--choice", "c", "--context", "c"], "")
+        assert ambiguous.exit_code == 2
+
+        let single = run_cli(["classify", "--question", "Q", "--choices", "only", "--context", "c"], "")
+        assert single.exit_code == 2
+
+        let repeated = run_cli(["classify", "--question", "Q", "--choice", "a,b", "--choice", "c", "--context", "ctx"], "")
+        assert repeated.exit_code == 0
+        assert cli_json_object(repeated)
+    }
+}
+
+test "CLI quick commands reject oversized inputs and unknown providers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let long_question = ""
+        for _ in 0..4097 {
+            long_question.push("q")
+        }
+        let too_long = run_cli(["ask", "--question", long_question, "--context", "c"], "")
+        assert too_long.exit_code == 2
+        assert too_long.stderr.contains("usage:")
+
+        let unknown = run_cli(["ask", "--question", "Q", "--context", "c", "--provider", "stranger"], "")
+        assert unknown.exit_code == 2
+        assert unknown.stderr.contains("unknown provider")
+
+        let fixture = run_cli(["ask", "--question", "Q", "--context", "c", "--provider", "fixture"], "")
+        assert fixture.exit_code == 2
+    }
+}
+
+test "CLI live selection fails closed before any claim" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let gated = run_cli(["ask", "--question", "Q", "--context", "c", "--provider", "typesafe"], "")
+        assert gated.exit_code == 2
+        assert gated.stdout.is_empty()
+        assert gated.stderr.contains("security-gated")
+        assert !gated.stderr.contains("accepted")
+
+        let profile = run_cli(["ask", "--question", "Q", "--context", "c", "--profile", "personal"], "")
+        assert profile.exit_code == 2
+        assert profile.stdout.is_empty()
+        assert profile.stderr.contains("not activated")
+
+        let models = run_cli(["models", "list", "--provider", "typesafe"], "")
+        assert models.exit_code == 2
+        assert models.stdout.is_empty()
+    }
+}
+
+test "CLI models list is deterministic fake catalog JSON" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let catalog = run_cli(["models", "list"], "")
+        assert catalog.exit_code == 0
+        assert catalog.stderr.is_empty()
+        assert cli_json_object(catalog)
+        assert catalog.stdout.contains("\"provenance\":\"fake\"")
+        assert catalog.stdout.contains("fake-model")
+    }
+}
+
+test "CLI init writes nonsecret starters and refuses overwrite" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-init") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let dir = std.r#test.TempDir.path(temp)
+        let first = run_cli(["init", dir.clone()], "")
+        assert first.exit_code == 0
+        assert cli_json_object(first)
+        assert first.stdout.contains("contract.toml")
+        let contract = std.sys.Fs.read_regular_bounded("${dir}/contract.toml", 65536) catch {
+            error => {
+                let _ = error
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        let contract_text = std.text.from_utf8_slice(contract.view_of()) ?? ""
+        assert contract_text.contains("type = 'noul'")
+        assert !contract_text.contains("secret")
+
+        let again = run_cli(["init", dir.clone()], "")
+        assert again.exit_code == 2
+        assert again.stdout.is_empty()
+        assert again.stderr.contains("refusing to overwrite")
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI auth reports the gate before reading keys and keeps status local" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let login = run_cli(["auth", "login", "--stdin"], "unused-stdin-value")
+        assert login.exit_code == 2
+        assert login.stdout.is_empty()
+        assert login.stderr.contains("blocked before reading the key")
+        assert !login.stderr.contains("unused-stdin-value")
+
+        let status = run_cli(["auth", "status", "--profile", "personal"], "")
+        assert status.exit_code == 0
+        assert cli_json_object(status)
+        assert status.stdout.contains("\"credential_present\":false")
+        assert status.stdout.contains("\"source\":\"none\"")
+        assert status.stdout.contains("\"live_verified\":false")
+
+        let logout = run_cli(["auth", "logout"], "")
+        assert logout.exit_code == 0
+        assert logout.stdout.contains("environment overrides remain")
+        assert logout.stdout.contains("remote revocation is separate")
+    }
+}
+
+test "CLI config and profile commands stay local and typed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-cli-config") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.path(temp))
+        std.sys.Env.Test.unset("HOME")
+
+        let path = run_cli(["config", "path"], "")
+        assert path.exit_code == 0
+        assert path.stdout.contains("/bloodjev/config.toml")
+
+        let list_before = run_cli(["profile", "list"], "")
+        assert list_before.exit_code == 0
+        assert cli_json_object(list_before)
+
+        let created = run_cli(["profile", "create", "personal"], "")
+        assert created.exit_code == 0
+        assert created.stdout.contains("\"created\":\"personal\"")
+
+        let duplicate = run_cli(["profile", "create", "personal"], "")
+        assert duplicate.exit_code == 2
+
+        let shown = run_cli(["config", "show"], "")
+        assert shown.exit_code == 0
+        assert cli_json_object(shown)
+        assert shown.stdout.contains("\"name\":\"personal\"")
+
+        let used = run_cli(["profile", "use", "personal"], "")
+        assert used.exit_code == 0
+        assert used.stdout.contains("\"default_profile\":\"personal\"")
+
+        let removed = run_cli(["profile", "remove", "personal"], "")
+        assert removed.exit_code == 0
+        assert removed.stdout.contains("\"removed\":\"personal\"")
+
+        let missing = run_cli(["profile", "use", "personal"], "")
+        assert missing.exit_code == 2
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI doctor reports local checks and blocks live without a claim" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-doctor") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.path(temp))
+        std.sys.Env.Test.unset("HOME")
+        let ready = run_cli(["profile", "create", "personal"], "")
+        assert ready.exit_code == 0
+        let local = run_cli(["doctor"], "")
+        assert local.exit_code == 0
+        assert cli_json_object(local)
+        assert local.stdout.contains("\"name\":\"toolchain\"")
+        assert local.stdout.contains("\"live_checked\":false")
+
+        let live = run_cli(["doctor", "--live"], "")
+        assert live.exit_code == 1
+        assert cli_json_object(live)
+        assert live.stdout.contains("\"status\":\"blocked\"")
+        assert !live.stdout.contains("\"status\":\"accepted\"")
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI quick exit codes cover success, io failure, usage and policy rejection" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let accepted = run_cli(["ask", "--question", "Q", "--context", "c"], "")
+        assert accepted.exit_code == 0
+
+        let io_failure = run_cli(["locate", "--question", "Q", "--image", "/nonexistent/missing.png"], "")
+        assert io_failure.exit_code == 1
+        assert io_failure.stdout.is_empty()
+        assert io_failure.stderr.contains("could not read image")
+
+        let usage = run_cli(["ask", "--context", "c"], "")
+        assert usage.exit_code == 2
+        assert usage.stdout.is_empty()
+
+        let contract = "[pyjev]\nschema = 2\n\n[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.6\n"
+        let rejected = run_cli(["decide", "-", "--provider", "fake", "--decision", "answer"], contract)
+        assert rejected.exit_code == 3
+        assert rejected.stdout.contains("\"status\":\"rejected\"")
+        assert !rejected.stdout.contains("\"value\"")
+    }
+}
+
+test "CLI demo list and demo run stay compatible with legacy dispatch" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let listed = run_cli(["demo", "list"], "")
+        assert listed.exit_code == 0
+        assert cli_json_object(listed)
+        assert listed.stdout.contains("bloodguard")
+        assert listed.stdout.contains("bloodreplay")
+
+        let ran = run_cli(["demo", "run", "bloodguard", "--case", "safe-read", "--provider", "fixture"], "")
+        assert ran.exit_code == 0
+        assert ran.stdout.contains("BloodGuard")
+
+        let legacy = run_cli(["demo", "bloodguard", "--case", "safe-read", "--provider", "fixture"], "")
+        assert legacy.exit_code == 0
+        assert legacy.stdout == ran.stdout
+
+        let unknown = run_cli(["demo", "run", "missing", "--case", "x", "--provider", "fixture"], "")
+        assert unknown.exit_code == 2
+        assert unknown.stderr.contains("unknown demo")
+    }
+}

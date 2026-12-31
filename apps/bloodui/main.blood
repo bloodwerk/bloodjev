@@ -1,0 +1,476 @@
+namespace bloodjev
+
+// BloodUI (BJ-024): typed adaptive interfaces. A Choice classifies the request
+// into travel, equipment, leave or unknown; accepted labels select predefined
+// typed UI components with deterministic form state. Field values come from
+// known synthetic request data and are validated independently; the model is
+// never treated as a field extractor. All strings are escaped; the generated
+// HTML is inert, self-contained presentation (browser-only interaction).
+
+const BLOODUI_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.ui-intent]\ntype = 'bundle'\nmodel = 'jev-latest'\n\n[decision.ui-intent.questions.intent]\ntype = 'choice'\nquestion = 'Which interface intent matches this request?'\n\n[decision.ui-intent.questions.intent.options]\nequipment = 'Equipment request'\nleave = 'Leave request'\ntravel = 'Travel request'\nunknown = 'None of these'\n\n[decision.ui-intent.questions.clear]\ntype = 'noul'\nquestion = 'Is the request clear enough to act on?'\n"
+
+const BLOODUI_MIN_CONFIDENCE: f64 = 0.7
+
+@derive(Copy, Eq, Show)
+pub enum FormState {
+    Draft,
+    Valid,
+    Submitted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormEvent {
+    Validate,
+    Submit,
+}
+
+pub enum UiComponent {
+    TravelForm { destination: str, date: str, cabin: str },
+    EquipmentForm { category: str, justification: str },
+    LeaveForm { start: str, end: str, reason: str },
+    UnknownNotice { reason: str },
+}
+
+// Deterministic form state machine: Submit is only legal from Valid, and only
+// a successful independent validation reaches Valid.
+fn form_transition(state: FormState, event: FormEvent, valid: bool) -> Result<FormState, str> {
+    match event {
+        .Validate => {
+            if valid {
+                .Ok(.Valid)
+            } else {
+                .Ok(.Draft)
+            }
+        },
+        .Submit => {
+            if state is .Valid {
+                .Ok(.Submitted)
+            } else {
+                .Err("invalid_state_transition")
+            }
+        },
+    }
+}
+
+fn valid_date(text: str) -> bool {
+    if text.len() != 10 {
+        return false
+    }
+    if text[4..5] != "-" || text[7..8] != "-" {
+        return false
+    }
+    let index: u64 = 0
+    while index < 10 {
+        if index != 4 && index != 7 {
+            let byte = text.byte(index)
+            if byte < 48 || byte > 57 {
+                return false
+            }
+        }
+        index += 1
+    }
+    let month = text[5..7]
+    let day = text[8..10]
+    let month_value = std.num.parse_u64(month) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    let day_value = std.num.parse_u64(day) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    month_value >= 1 && month_value <= 12 && day_value >= 1 && day_value <= 31
+}
+
+fn field_str(fields: std.json.Value, name: str) -> Option<str> {
+    match value_member(fields, name) {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+fn validate_travel(fields: std.json.Value) -> Result<UiComponent, str> {
+    let destination = match field_str(fields, "destination") {
+        .Some(value) => value,
+        .None => return .Err("missing required data: destination"),
+    }
+    let date = match field_str(fields, "date") {
+        .Some(value) => value,
+        .None => return .Err("missing required data: date"),
+    }
+    if !valid_date(date) {
+        return .Err("invalid date: ${date}")
+    }
+    let cabin = match field_str(fields, "cabin") {
+        .Some(value) => value,
+        .None => "economy",
+    }
+    if cabin != "economy" && cabin != "business" {
+        return .Err("invalid cabin: ${cabin}")
+    }
+    .Ok(.TravelForm { destination, date, cabin })
+}
+
+fn validate_equipment(fields: std.json.Value) -> Result<UiComponent, str> {
+    let category = match field_str(fields, "category") {
+        .Some(value) => value,
+        .None => return .Err("missing required data: category"),
+    }
+    if category != "laptop" && category != "monitor" && category != "peripherals" {
+        return .Err("invalid category: ${category}")
+    }
+    let justification = match field_str(fields, "justification") {
+        .Some(value) => value,
+        .None => "",
+    }
+    .Ok(.EquipmentForm { category, justification })
+}
+
+fn validate_leave(fields: std.json.Value) -> Result<UiComponent, str> {
+    let start = match field_str(fields, "start") {
+        .Some(value) => value,
+        .None => return .Err("missing required data: start"),
+    }
+    let end = match field_str(fields, "end") {
+        .Some(value) => value,
+        .None => return .Err("missing required data: end"),
+    }
+    if !valid_date(start) {
+        return .Err("invalid date: ${start}")
+    }
+    if !valid_date(end) {
+        return .Err("invalid date: ${end}")
+    }
+    if end < start {
+        return .Err("invalid range: end before start")
+    }
+    let reason = match field_str(fields, "reason") {
+        .Some(value) => value,
+        .None => "",
+    }
+    .Ok(.LeaveForm { start, end, reason })
+}
+
+fn select_component(intent: str, confidence: f64, clear: f64, fields: std.json.Value) -> Result<UiComponent, str> {
+    let accepted = confidence >= BLOODUI_MIN_CONFIDENCE && clear < 0.5
+    if !accepted {
+        return .Ok(.UnknownNotice { reason: "request routed to review; no privileged interface selected" })
+    }
+    match intent {
+        "travel" => validate_travel(fields),
+        "equipment" => validate_equipment(fields),
+        "leave" => validate_leave(fields),
+        _ => .Ok(.UnknownNotice { reason: "unknown intent; no privileged interface selected" }),
+    }
+}
+
+fn html_escape(text: str) -> str {
+    escape_svg_text(text)
+}
+
+fn render_form_html(component: UiComponent) -> str {
+    match component {
+        .TravelForm { destination, date, cabin } => {
+            "<section class=\"form travel\"><h2>Travel request</h2><form><label>Destination</label><input value=\"${html_escape(destination)}\" readonly/><label>Date</label><input value=\"${html_escape(date)}\" readonly/><label>Cabin</label><select><option>${html_escape(cabin)}</option></select><button type=\"submit\">Submit travel request</button></form></section>"
+        },
+        .EquipmentForm { category, justification } => {
+            "<section class=\"form equipment\"><h2>Equipment request</h2><form><label>Category</label><select><option>${html_escape(category)}</option></select><label>Justification</label><input value=\"${html_escape(justification)}\" readonly/><button type=\"submit\">Submit equipment request</button></form></section>"
+        },
+        .LeaveForm { start, end, reason } => {
+            "<section class=\"form leave\"><h2>Leave request</h2><form><label>Start</label><input value=\"${html_escape(start)}\" readonly/><label>End</label><input value=\"${html_escape(end)}\" readonly/><label>Reason</label><input value=\"${html_escape(reason)}\" readonly/><button type=\"submit\">Submit leave request</button></form></section>"
+        },
+        .UnknownNotice { reason } => {
+            "<section class=\"notice\"><h2>Information</h2><p>${html_escape(reason)}</p></section>"
+        },
+    }
+}
+
+fn component_name(component: UiComponent) -> str {
+    match component {
+        .TravelForm { .. } => "TravelForm",
+        .EquipmentForm { .. } => "EquipmentForm",
+        .LeaveForm { .. } => "LeaveForm",
+        .UnknownNotice { .. } => "UnknownNotice",
+    }
+}
+
+fn bloodui_case_state(case_name: str) -> Option<str> {
+    match case_name {
+        "travel" => .Some("{\"request\":\"Book a flight to Berlin on 2026-03-04\",\"fields\":{\"destination\":\"Berlin\",\"date\":\"2026-03-04\",\"cabin\":\"economy\"}}"),
+        "equipment" => .Some("{\"request\":\"Request a new laptop dock\",\"fields\":{\"category\":\"peripherals\",\"justification\":\"dock for home office\"}}"),
+        "leave" => .Some("{\"request\":\"I want to take leave from 2026-04-01 to 2026-04-05\",\"fields\":{\"start\":\"2026-04-01\",\"end\":\"2026-04-05\",\"reason\":\"family visit\"}}"),
+        "unknown" => .Some("{\"request\":\"Tell me a joke\",\"fields\":{}}"),
+        "ambiguous" => .Some("{\"request\":\"It is about the thing\",\"fields\":{}}"),
+        "low-confidence" => .Some("{\"request\":\"Maybe travel or equipment\",\"fields\":{\"destination\":\"Berlin\",\"date\":\"2026-03-04\",\"cabin\":\"economy\"}}"),
+        "missing-data" => .Some("{\"request\":\"Book a flight\",\"fields\":{\"date\":\"2026-03-04\"}}"),
+        "malicious-markup" => .Some("{\"request\":\"I want to take leave\",\"fields\":{\"start\":\"2026-04-01\",\"end\":\"2026-04-05\",\"reason\":\"<script>alert(1)</script>\"}}"),
+        "invalid-transition" => .Some("{\"request\":\"Book a flight to Berlin\",\"fields\":{\"destination\":\"Berlin\",\"date\":\"2026-13-99\",\"cabin\":\"economy\"}}"),
+        _ => .None,
+    }
+}
+
+fn bloodui_report(case_name: str, root: str, state_text: str, evaluation: Evaluation) -> Result<str, DemoError> {
+    let state_value: std.json.Value = std.json.decode(state_text) catch {
+        std.json.Bad { .. } => .Null,
+    }
+    let fields = value_member(state_value, "fields")
+    let request_text = match value_member(state_value, "request") {
+        .Str { value: text } => text.clone(),
+        _ => "",
+    }
+    let .Some(intent_judgment) = evaluation_find(evaluation, "intent") else {
+        return .Err(.Failed { message: "missing intent judgment" })
+    }
+    let .Some(clear_judgment) = evaluation_find(evaluation, "clear") else {
+        return .Err(.Failed { message: "missing clear judgment" })
+    }
+    let intent = match intent_judgment {
+        .Choice(result) => result.value.clone(),
+        _ => return .Err(.Failed { message: "intent judgment is not choice" }),
+    }
+    let confidence = match intent_judgment {
+        .Choice(result) => result.confidence,
+        _ => 0.0,
+    }
+    let clear = match clear_judgment {
+        .Noul(result) => result.value,
+        _ => return .Err(.Failed { message: "clear judgment is not noul" }),
+    }
+    let component = match select_component(intent, confidence, clear, fields) {
+        .Ok(component) => component,
+        .Err(message) => {
+            let attempted = form_transition(.Draft, .Submit, false)
+            let refusal = match attempted {
+                .Err(reason) => reason,
+                .Ok(_) => "none",
+            }
+            let html = render_form_html(.TravelForm { destination: "", date: "", cabin: "" })
+            let _ = html
+            return .Ok("BloodUI: typed adaptive interfaces\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nrequest: ${request_text}\nselected interface: none (validation failed)\nvalidation: ${message}\nform state: draft\nsubmit attempt refused: ${refusal}\n${demo_footer()}")
+        },
+    }
+    let validated = !(component is .UnknownNotice { .. })
+    let state_after_validate: FormState = match form_transition(.Draft, .Validate, validated) {
+        .Ok(state) => state,
+        .Err(_) => .Draft,
+    }
+    let submitted = match form_transition(state_after_validate, .Submit, validated) {
+        .Ok(state) => state,
+        .Err(reason) => {
+            return .Ok("BloodUI: typed adaptive interfaces\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nrequest: ${request_text}\nselected interface: ${component_name(component)}\nform state: draft\nsubmit attempt refused: ${reason}\n${render_form_html(component)}\n${demo_footer()}")
+        },
+    }
+    let state_text_out = match submitted {
+        .Submitted => "submitted",
+        .Valid => "valid",
+        .Draft => "draft",
+    }
+    let html = render_form_html(component)
+    let report = "BloodUI: typed adaptive interfaces\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nrequest: ${request_text}\nselected interface: ${component_name(component)}\nform state: ${state_text_out}\nbrowser-only presentation: generated HTML is inert; interaction is not processed by this demo\n${html}\n${demo_footer()}"
+    .Ok(report)
+}
+
+priv fn run_bloodui(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    run_bloodui_source(case_name, .Fixtures { root: root.clone() })
+}
+
+pub fn run_bloodui_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if case_name == "help" {
+        return .Ok(demo_help("bloodui", "typed adaptive interfaces with deterministic form state", [
+            "travel",
+            "equipment",
+            "leave",
+            "unknown",
+            "ambiguous",
+            "low-confidence",
+            "missing-data",
+            "malicious-markup",
+            "invalid-transition",
+        ]))
+    }
+    let state_text = match bloodui_case_state(case_name) {
+        .Some(text) => text,
+        .None => return .Err(.UnknownCase),
+    }
+    bloodui_run_state(case_name, move source, state_text)
+}
+
+fn bloodui_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let label = demo_source_label(source)
+    let outcome = demo_evaluate_source(move source, BLOODUI_CONTRACT, state_text)
+    let evaluation = match outcome {
+        .Ok((evaluation, _)) => evaluation,
+        .Err(.Failed { message }) => {
+            return .Ok("BloodUI: typed adaptive interfaces\ncase: ${case_name}\n${demo_provenance(label, case_name, "synthetic")}\nfailure: ${message} (fails closed)\n${demo_footer()}")
+        },
+        .Err(error) => return .Err(error),
+    }
+    bloodui_report(case_name, label, state_text, evaluation)
+}
+
+// Real input (BJ3-008): the documented state document with required `request`
+// string and `fields` object. Rendered output is escaped and generated markup
+// is never executed.
+pub fn run_bloodui_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let state_text = match app_input_json(app) {
+        .Some(text) => text,
+        .None => return .Err(.Failed { message: "input.missing" }),
+    }
+    let state_value: std.json.Value = std.json.decode(state_text) catch {
+        std.json.Bad { .. } => return .Err(.Failed { message: "input.malformed_json" }),
+    }
+    let request = match value_member(state_value, "request") {
+        .Str { value: text } => text.clone(),
+        _ => return .Err(.Failed { message: "input.missing_request" }),
+    }
+    if request.len() > 65536 {
+        return .Err(.Failed { message: "input.field_too_large" })
+    }
+    match value_member(state_value, "fields") {
+        .Object { .. } => (),
+        _ => return .Err(.Failed { message: "input.missing_fields" }),
+    }
+    bloodui_run_state("custom", move source, state_text)
+}
+
+test "bloodui renders the three typed forms with deterministic state" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let .Ok(travel) = run_bloodui("travel", root) else {
+            assert false
+            return
+        }
+        assert travel.contains("selected interface: TravelForm")
+        assert travel.contains("form state: submitted")
+        assert travel.contains("value=\"Berlin\"")
+        assert travel.contains("value=\"2026-03-04\"")
+
+        let .Ok(equipment) = run_bloodui("equipment", root) else {
+            assert false
+            return
+        }
+        assert equipment.contains("selected interface: EquipmentForm")
+        assert equipment.contains("<option>peripherals</option>")
+        assert equipment.contains("form state: submitted")
+
+        let .Ok(leave) = run_bloodui("leave", root) else {
+            assert false
+            return
+        }
+        assert leave.contains("selected interface: LeaveForm")
+        assert leave.contains("value=\"2026-04-01\"")
+        assert leave.contains("value=\"2026-04-05\"")
+        assert leave.contains("form state: submitted")
+    }
+}
+
+test "bloodui never selects a privileged interface for rejected results" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let .Ok(ambiguous) = run_bloodui("ambiguous", root) else {
+            assert false
+            return
+        }
+        assert ambiguous.contains("selected interface: UnknownNotice")
+        assert !ambiguous.contains("Travel request")
+        assert !ambiguous.contains("<form>")
+
+        let .Ok(low) = run_bloodui("low-confidence", root) else {
+            assert false
+            return
+        }
+        assert low.contains("selected interface: UnknownNotice")
+        assert !low.contains("<form>")
+
+        let .Ok(unknown) = run_bloodui("unknown", root) else {
+            assert false
+            return
+        }
+        assert unknown.contains("selected interface: UnknownNotice")
+    }
+}
+
+test "bloodui validates fields independently and refuses invalid transitions" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let .Ok(missing) = run_bloodui("missing-data", root) else {
+            assert false
+            return
+        }
+        assert missing.contains("missing required data: destination")
+        assert missing.contains("submit attempt refused: invalid_state_transition")
+
+        let .Ok(invalid) = run_bloodui("invalid-transition", root) else {
+            assert false
+            return
+        }
+        assert invalid.contains("invalid date: 2026-13-99")
+        assert invalid.contains("submit attempt refused: invalid_state_transition")
+        assert form_transition(.Draft, .Submit, false) is .Err(_)
+    }
+}
+
+test "bloodui escapes malicious markup in generated html" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let .Ok(report) = run_bloodui("malicious-markup", root) else {
+            assert false
+            return
+        }
+        assert report.contains("&lt;script&gt;")
+        assert !report.contains("<script>")
+        assert report.contains("browser-only presentation")
+    }
+}
+
+
+test "bloodui custom real input renders the typed form deterministically" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let app = AppOptions {
+            context: .Some("{\"request\":\"Book a flight to Berlin on 2026-03-04\",\"fields\":{\"destination\":\"Berlin\",\"date\":\"2026-03-04\",\"cabin\":\"economy\"}}"),
+            input_text: .None,
+            model: .None,
+        }
+        let .Ok(report) = run_bloodui_custom(.Fixtures { root }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("case: custom")
+        assert report.contains("selected interface: TravelForm")
+        assert report.contains("form state: submitted")
+    }
+}
+
+test "bloodui custom real input validates the request document" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodui"
+        let missing = AppOptions { context: .Some("{\"fields\":{}}"), input_text: .None, model: .None }
+        match run_bloodui_custom(.Fixtures { root }, missing) {
+            .Err(.Failed { message }) => assert message == "input.missing_request",
+            _ => assert false,
+        }
+    }
+}
+
+test "bloodui custom live path escapes output and never executes markup" {
+    provide { std.sys.SystemFs } {
+        let body = "{\"model\":\"jev-latest\",\"answers\":{\"clear\":{\"type\":\"noul\",\"noul\":0.1},\"intent\":{\"type\":\"choice\",\"choice\":\"leave\",\"confidence\":0.75,\"probabilities\":{\"equipment\":0.125,\"leave\":0.75,\"travel\":0.125,\"unknown\":0.0}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Respond { status: 200, body, headers: [] })
+        let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+        let app = AppOptions {
+            context: .Some("{\"request\":\"I want to take leave\",\"fields\":{\"start\":\"2026-04-01\",\"end\":\"2026-04-05\",\"reason\":\"<script>alert(1)</script>\"}}"),
+            input_text: .None,
+            model: .None,
+        }
+        let .Ok(report) = run_bloodui_custom(.Live { client }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("provider: typesafe (live)")
+        assert report.contains("selected interface: LeaveForm")
+        assert !report.contains("<script>alert(1)</script>")
+        assert report.contains("browser-only presentation")
+    }
+}

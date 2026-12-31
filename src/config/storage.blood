@@ -1,0 +1,159 @@
+namespace bloodjev
+
+const MAX_CONFIG_BYTES: u64 = 1048576
+
+priv fn config_file_path_valid(path: str) -> bool {
+    path.starts_with("/") && path.ends_with("/bloodjev/config.toml") && !path.contains("\\") && std.path.normalize(path) == path
+}
+
+priv fn profile_io_error(error: std.sys.IoError) -> ProfileError {
+    if error.kind is .Denied || error.kind is .NotPermitted {
+        .PermissionDenied
+    } else {
+        .ConfigIo
+    }
+}
+
+priv fn ensure_config_directory(path: str, create_missing: bool) -> Result<(), ProfileError> needs { std.sys.Fs } {
+    if !valid_config_home(path) {
+        return .Err(.InvalidConfigPath)
+    }
+    let current = ""
+    for component in path.split("/") {
+        if component.is_empty() {
+            continue
+        }
+        current = "${current}/${component}"
+        let exists = std.sys.Fs.exists(current) catch {
+            error => return .Err(profile_io_error(error)),
+        }
+        if !exists {
+            if !create_missing {
+                return .Err(.ConfigIo)
+            }
+            std.sys.Fs.create_dir_mode(current, 0o700) catch {
+                error => {
+                    if !(error.kind is .Exists) {
+                        return .Err(profile_io_error(error))
+                    }
+                },
+            }
+        }
+        let stat = std.sys.Fs.lstat(current) catch {
+            error => return .Err(profile_io_error(error)),
+        }
+        if stat.kind is .Symlink || !(stat.kind is .Dir) {
+            return .Err(.InvalidConfigPath)
+        }
+        if current == path && stat.mode != 0 {
+            if (stat.mode & 0o077) != 0 || (stat.mode & 0o700) != 0o700 {
+                return .Err(.InsecureConfigDirectory)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn remove_config_temp(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(path)) catch {
+        error => return error.kind is .NotFound,
+    }
+    true
+}
+
+priv fn write_config_temp_atomic(path: str, text: str) -> Result<(), ProfileError> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp_path = "${path}.tmp.${pid}.${nonce}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .CreateNew, 0o600) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        error => {
+            std.sys.Fs.close_quiet(move fd)
+            remove_config_temp(temp_path)
+            return .Err(profile_io_error(error))
+        },
+    }
+    std.sys.Fs.close(fd) catch {
+        error => {
+            remove_config_temp(temp_path)
+            return .Err(profile_io_error(error))
+        },
+    }
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(temp_path), std.path.OsPath.from_str(path)) catch {
+        error => {
+            remove_config_temp(temp_path)
+            return .Err(profile_io_error(error))
+        },
+    }
+    .Ok(())
+}
+
+priv fn load_profile_config_at(path: str) -> Result<ProfilesConfig, ProfileError> needs { std.sys.Fs } {
+    if !config_file_path_valid(path) {
+        return .Err(.InvalidConfigPath)
+    }
+    let config_dir = std.path.parent(path) catch {
+        _ => return .Err(.InvalidConfigPath),
+    }
+    let dir_exists = std.sys.Fs.exists(config_dir) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    if !dir_exists {
+        return .Ok(empty_profiles_config())
+    }
+    ensure_config_directory(config_dir, false)?
+    let file_exists = std.sys.Fs.exists(path) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    if !file_exists {
+        return .Ok(empty_profiles_config())
+    }
+    let stat = std.sys.Fs.lstat(path) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    if !(stat.kind is .File) {
+        return .Err(.InvalidConfigPath)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    let text = bytes.to_str() catch {
+        _ => return .Err(.MalformedConfig),
+    }
+    parse_profiles_config(text)
+}
+
+priv fn save_profile_config_at(path: str, config: ProfilesConfig) -> Result<(), ProfileError> needs { std.sys.Fs } {
+    if !config_file_path_valid(path) {
+        return .Err(.InvalidConfigPath)
+    }
+    let text = serialize_profiles_config(config)?
+    let config_dir = std.path.parent(path) catch {
+        _ => return .Err(.InvalidConfigPath),
+    }
+    ensure_config_directory(config_dir, true)?
+    let file_exists = std.sys.Fs.exists(path) catch {
+        error => return .Err(profile_io_error(error)),
+    }
+    if file_exists {
+        let stat = std.sys.Fs.lstat(path) catch {
+            error => return .Err(profile_io_error(error)),
+        }
+        if !(stat.kind is .File) {
+            return .Err(.InvalidConfigPath)
+        }
+    }
+    write_config_temp_atomic(path, text)
+}
+
+pub fn load_user_profile_config() -> Result<ProfilesConfig, ProfileError> needs { std.sys.Env, std.sys.Fs } {
+    let paths = user_config_paths()?
+    load_profile_config_at(paths.config_file)
+}
+
+pub fn save_user_profile_config(config: ProfilesConfig) -> Result<(), ProfileError> needs { std.sys.Env, std.sys.Fs } {
+    let paths = user_config_paths()?
+    save_profile_config_at(paths.config_file, config)
+}

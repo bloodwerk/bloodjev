@@ -1,0 +1,1101 @@
+namespace bloodjev
+
+// Section 7 isolated HTTPS matrix (BJ3-005). A local HTTPS test server (pure-Blood
+// `tls.TlsServer` over `std.sys.Net` sockets) and ed25519 test PKI exercise the
+// bounded AWS-LC-backed client engine: chain/hostname verification, SNI behavior,
+// framing and size bounds, deadline and cancellation handling, typed failures,
+// one-request semantics, and credential handling. All keys and names are test
+// fixtures; the credential is a synthetic canary that must never leave the wire.
+
+@derive(Copy)
+priv enum MatrixError {
+    Setup,
+}
+
+// ---- test PKI (RFC 5280 DER, ed25519) ----
+
+priv const ED25519_ALG_ID: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]
+priv const OID_COMMON_NAME: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03]
+priv const OID_SAN: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x11]
+priv const EXT_CA_TRUE: [u8; 17] = [
+    0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff,
+    0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff,
+]
+priv const EXT_CA_FALSE: [u8; 14] = [
+    0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00,
+]
+priv const EXT_KU_CERT_SIGN: [u8; 16] = [
+    0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x02, 0x04,
+]
+priv const EXT_KU_DIG_SIG: [u8; 16] = [
+    0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80,
+]
+priv const EXT_EKU_SERVER_AUTH: [u8; 21] = [
+    0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+]
+
+@derive(Copy)
+priv enum CertRole {
+    Ca,
+    Leaf,
+}
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let n = body.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 4)
+    out.push_byte(tag)
+    if n < 0x80 {
+        out.push_byte(n.to_u8())
+    } else if n <= 0xff {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(n.to_u16())
+    }
+    out.push_bytes(body)
+    out
+}
+
+priv fn der_cn_name(cn: str) -> Vec<u8> {
+    let atv: Vec<u8> = []
+    atv.push_bytes(OID_COMMON_NAME)
+    atv.push_bytes(der_wrap(0x0c, cn).view_of())
+    let seq = der_wrap(0x30, atv.view_of())
+    let rdn = der_wrap(0x31, seq.view_of())
+    der_wrap(0x30, rdn.view_of())
+}
+
+priv fn build_ed25519_cert(
+    serial: u8,
+    issuer_cn: str,
+    issuer_seed: [u8; 32],
+    subject_cn: str,
+    subject_seed: [u8; 32],
+    role: CertRole,
+    san_dns: Option<str>,
+    not_before: str,
+    not_after: str,
+) -> Vec<u8> {
+    let tbs_body: Vec<u8> = []
+    // version [0] EXPLICIT INTEGER 2, serialNumber, signature AlgorithmIdentifier.
+    tbs_body.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, serial])
+    tbs_body.push_bytes(ED25519_ALG_ID)
+    tbs_body.push_bytes(der_cn_name(issuer_cn).view_of())
+    let val_body: Vec<u8> = []
+    val_body.push_bytes(der_wrap(0x17, not_before).view_of())
+    val_body.push_bytes(der_wrap(0x17, not_after).view_of())
+    tbs_body.push_bytes(der_wrap(0x30, val_body.view_of()).view_of())
+    tbs_body.push_bytes(der_cn_name(subject_cn).view_of())
+
+    let pub_key = std.crypto.ed25519_public(subject_seed)
+    let pk_bits: Vec<u8> = Vec.with_capacity(33)
+    pk_bits.push_byte(0)
+    pk_bits.push_bytes(pub_key)
+    let spki_body: Vec<u8> = []
+    spki_body.push_bytes(ED25519_ALG_ID)
+    spki_body.push_bytes(der_wrap(0x03, pk_bits.view_of()).view_of())
+    tbs_body.push_bytes(der_wrap(0x30, spki_body.view_of()).view_of())
+
+    let exts_body: Vec<u8> = []
+    match role {
+        .Ca => {
+            exts_body.push_bytes(EXT_CA_TRUE)
+            exts_body.push_bytes(EXT_KU_CERT_SIGN)
+        },
+        .Leaf => {
+            exts_body.push_bytes(EXT_CA_FALSE)
+            exts_body.push_bytes(EXT_KU_DIG_SIG)
+            exts_body.push_bytes(EXT_EKU_SERVER_AUTH)
+            if san_dns is .Some(dns) {
+                let gn = der_wrap(0x82, dns)
+                let ext_body: Vec<u8> = []
+                ext_body.push_bytes(OID_SAN)
+                ext_body.push_bytes(der_wrap(0x04, der_wrap(0x30, gn.view_of()).view_of()).view_of())
+                exts_body.push_bytes(der_wrap(0x30, ext_body.view_of()).view_of())
+            }
+        },
+    }
+    tbs_body.push_bytes(der_wrap(0xa3, der_wrap(0x30, exts_body.view_of()).view_of()).view_of())
+
+    let tbs = der_wrap(0x30, tbs_body.view_of())
+    let sig = std.crypto.ed25519_sign_bytes(issuer_seed, tbs.view_of())
+    let sig_bits: Vec<u8> = Vec.with_capacity(65)
+    sig_bits.push_byte(0)
+    sig_bits.push_bytes(sig)
+    let cert_body: Vec<u8> = []
+    cert_body.push_bytes(tbs.view_of())
+    cert_body.push_bytes(ED25519_ALG_ID)
+    cert_body.push_bytes(der_wrap(0x03, sig_bits.view_of()).view_of())
+    der_wrap(0x30, cert_body.view_of())
+}
+
+priv struct TestChain {
+    root_der: Vec<u8>
+    inter_der: Vec<u8>
+    leaf_der: Vec<u8>
+    leaf_seed: [u8; 32]
+}
+
+// `variant` separates independent chains (trusted vs untrusted roots). Validity
+// strings are RFC 5280 UTCTime values ("YYMMDDHHMMSSZ").
+priv fn make_chain(variant: u8, leaf_cn: str, san: Option<str>, not_before: str, not_after: str) -> TestChain {
+    let root_seed: [u8; 32] = [variant; 32]
+    let inter_seed: [u8; 32] = [variant + 1; 32]
+    let leaf_seed: [u8; 32] = [variant + 2; 32]
+    let root_der = build_ed25519_cert(1, "Matrix Root", root_seed, "Matrix Root", root_seed, .Ca, .None, not_before, not_after)
+    let inter_der = build_ed25519_cert(2, "Matrix Root", root_seed, "Matrix Inter", inter_seed, .Ca, .None, not_before, not_after)
+    let leaf_der = build_ed25519_cert(3, "Matrix Inter", inter_seed, leaf_cn, leaf_seed, .Leaf, san, not_before, not_after)
+    TestChain { root_der, inter_der, leaf_der, leaf_seed }
+}
+
+priv fn make_roots(anchors: [Vec<u8>]) -> std.sync.Shared<tls.TrustStore> {
+    let store = tls.TrustStore.new()
+    for anchor in anchors {
+        store.insert_der(anchor.view_of()) ?? ()
+    }
+    std.sync.Shared.new<tls.TrustStore>(move store)
+}
+
+// 2027-01-15T08:00:00Z: inside the 2026..2036 validity of the standard chain.
+priv fn test_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1800000000000000000 }
+}
+
+// ---- local HTTPS test server ----
+
+priv struct ServerRecord {
+    connections: u64
+    requests: Vec<Vec<u8>>
+}
+
+priv struct ScriptedReply {
+    raw: str
+    pre_tls: bool
+    delay_ms: u64
+    abrupt: bool
+}
+
+priv fn reply(raw: str, pre_tls: bool, delay_ms: u64, abrupt: bool) -> ScriptedReply {
+    ScriptedReply { raw: raw.clone(), pre_tls, delay_ms, abrupt }
+}
+
+priv struct ServeTask {
+    listener: std.os.Fd
+    chain: Vec<Vec<u8>>
+    leaf_seed: [u8; 32]
+    names: Vec<str>
+    use_fallback: bool
+    reply: ScriptedReply
+    expect_connections: u64
+}
+
+priv struct TestServer {
+    origin: str
+    thread: std.sys.Thread<ServerRecord>
+}
+
+@derive(Copy)
+priv enum RecvWord {
+    Data,
+    Eof,
+    Failed,
+}
+
+priv fn server_recv_some(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline_ns: u64) -> RecvWord needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    loop {
+        let count = std.sys.Net.recv_upto(fd, mut rx, HTTPS_RECV_CHUNK_BYTES) catch {
+            error => {
+                if error.kind is .WouldBlock {
+                    sock_wait(fd, false, deadline_ns, cancel) catch {
+                        failure => {
+                            let _ = failure
+                            return .Failed
+                        },
+                    }
+                    continue
+                }
+                return .Failed
+            },
+        }
+        if count == 0 {
+            return .Eof
+        }
+        return .Data
+    }
+}
+
+priv fn server_send_all(fd: std.os.Fd, data: std.bytes.Bytes, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let sent: u64 = 0
+    while sent < data.len() {
+        match sock_try_send(fd, data, sent) {
+            .Moved(count) => sent += count,
+            .Blocked => {
+                sock_wait(fd, true, deadline_ns, cancel) catch {
+                    failure => {
+                        let _ = failure
+                        return false
+                    },
+                }
+            },
+            .Closed => return false,
+        }
+    }
+    true
+}
+
+// Raw HTTP request framing for the test server: request head plus a
+// content-length body. Returns the total request length when complete.
+priv fn request_total(plain: [u8]) -> Option<u64> {
+    let marker: [u8; 4] = [13, 10, 13, 10]
+    let head_end = std.bytes.find(plain, 0, plain.len(), marker)
+    if head_end >= plain.len() {
+        return .None
+    }
+    let body_at = head_end + 4
+    let at: u64 = 0
+    let content_length: Option<u64> = .None
+    while at < head_end {
+        let start = at
+        let line_end = std.bytes.next_line(plain, mut at)
+        let line = plain[start..line_end]
+        if line.len() > 15 {
+            let prefix = std.text.ascii_lower_str(std.text.from_utf8_slice(line[..15]) ?? "")
+            if prefix == "content-length" {
+                let value_start = std.bytes.find_byte(line, 0, line.len(), 58) + 1
+                let digits = std.text.from_utf8_slice(line[value_start..]) ?? ""
+                content_length = parse_u64_digits(digits.trim())
+            }
+        }
+    }
+    let size = content_length ?? 0
+    if plain.len() >= body_at + size {
+        .Some(body_at + size)
+    } else {
+        .None
+    }
+}
+
+priv fn server_establish(fd: std.os.Fd, move hs: tls.ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, deadline_ns: u64) -> Option<tls.Session> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending = hs
+    loop {
+        let step = tls.ServerHandshake.step(move pending, mut rx, mut tx) catch {
+            failure => {
+                let _ = failure
+                return .None
+            },
+        }
+        match step {
+            .NeedMore { hs: next } => {
+                pending = next
+                let flushed = server_send_all(fd, tx, deadline_ns)
+                tx.clear()
+                if !flushed {
+                    let _ = tls.ServerHandshake.abort(move pending)
+                    return .None
+                }
+                match server_recv_some(fd, mut rx, deadline_ns) {
+                    .Data => (),
+                    _ => {
+                        let _ = tls.ServerHandshake.abort(move pending)
+                        return .None
+                    },
+                }
+            },
+            .Established { session, .. } => {
+                let flushed = server_send_all(fd, tx, deadline_ns)
+                tx.clear()
+                let _ = flushed
+                return .Some(session)
+            },
+        }
+    }
+}
+
+priv fn serve_connection(fd: std.os.Fd, task: ServeTask, mut record: ServerRecord) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + 10000000000
+    if task.reply.pre_tls {
+        let junk = std.bytes.Bytes.new()
+        junk.push_str(task.reply.raw)
+        let sent = server_send_all(fd, junk, deadline_ns)
+        let _ = sent
+        return
+    }
+    let server_cfg = tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: task.chain.clone(), key: tls.ServerKey.ed25519(task.leaf_seed), names: task.names.clone() }],
+        fallback: if task.use_fallback { .Some(0) } else { .None },
+        alpn: ["http/1.1"],
+        suites: [],
+        groups: [],
+    }
+    let tls_server = tls.TlsServer.from_config(move server_cfg) catch {
+        error => {
+            let _ = error
+            return
+        },
+    }
+    let hs = tls_server.handshake([0x55; 32])
+    tls.TlsServer.close(move tls_server)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(tls_session) = server_establish(fd, move hs, mut rx, mut tx, deadline_ns) else {
+        return
+    }
+    let plain = std.bytes.Bytes.new()
+    let request_done = false
+    while !request_done {
+        let opened = tls_session.open(mut rx, mut plain, mut tx) catch {
+            error => {
+                let _ = error
+                let _ = tls.Session.abort(move tls_session)
+                return
+            },
+        }
+        match opened {
+            .NeedMore => {
+                let flushed = server_send_all(fd, tx, deadline_ns)
+                tx.clear()
+                let _ = flushed
+                match server_recv_some(fd, mut rx, deadline_ns) {
+                    .Data => (),
+                    _ => {
+                        let _ = tls.Session.abort(move tls_session)
+                        return
+                    },
+                }
+            },
+            .Data => {
+                if request_total(plain.view_of()) is .Some(_) {
+                    request_done = true
+                }
+            },
+            .Handled => (),
+            .PeerClosed => {
+                let _ = tls.Session.abort(move tls_session)
+                return
+            },
+        }
+    }
+    record.requests.push(plain.view_of().to_vec())
+    if task.reply.delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(task.reply.delay_ms.to_i64()))
+    }
+    tls_session.seal_pair(task.reply.raw, [], mut tx) catch {
+        error => {
+            let _ = error
+            let _ = tls.Session.abort(move tls_session)
+            return
+        },
+    }
+    let flushed = server_send_all(fd, tx, deadline_ns)
+    tx.clear()
+    if !flushed {
+        let _ = tls.Session.abort(move tls_session)
+        return
+    }
+    if task.reply.abrupt {
+        tls.Session.abort(move tls_session)
+    } else {
+        tls.Session.close_notify(move tls_session, mut tx)
+        let _ = server_send_all(fd, tx, deadline_ns)
+    }
+}
+
+priv fn server_accept(listener: std.os.Fd, deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    loop {
+        let accepted = std.sys.Net.accept_nonblocking(listener) catch {
+            error => {
+                if error.kind is .WouldBlock {
+                    sock_wait(listener, false, deadline_ns, cancel) catch {
+                        failure => {
+                            let _ = failure
+                            return .None
+                        },
+                    }
+                    continue
+                }
+                return .None
+            },
+        }
+        return .Some(accepted)
+    }
+}
+
+priv fn run_test_server(move task: ServeTask) -> ServerRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let record = ServerRecord { connections: 0, requests: [] }
+    let index: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + 15000000000
+    while index < task.expect_connections {
+        let .Some(fd) = server_accept(task.listener, deadline_ns) else {
+            break
+        }
+        record.connections += 1
+        serve_connection(fd, task, mut record)
+        std.sys.Net.close_quiet(move fd)
+        index += 1
+    }
+    std.sys.Net.close_quiet(move task.listener)
+    record
+}
+
+priv fn start_test_server(
+    host: str,
+    chain: Vec<Vec<u8>>,
+    leaf_seed: [u8; 32],
+    names: Vec<str>,
+    use_fallback: bool,
+    move reply: ScriptedReply,
+    expect_connections: u64,
+) -> TestServer needs { std.sys.Net, std.sys.Dns, std.sys.Threads, std.sys.Poll, std.sys.Clock } fails { MatrixError } {
+    let resolved = std.sys.Dns.resolve(host) catch {
+        _ => fail MatrixError.Setup,
+    }
+    let addresses = std.sys.SocketAddr.from_dns(resolved, 0) catch {
+        _ => fail MatrixError.Setup,
+    }
+    let .Some(bind_addr) = addresses.get_view(0) else {
+        fail MatrixError.Setup
+    }
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None }) catch {
+        _ => fail MatrixError.Setup,
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        error => {
+            let _ = error
+            std.sys.Net.close_quiet(move listener)
+            fail MatrixError.Setup
+        },
+    }
+    let origin = "https://${host}:${port}"
+    let task = ServeTask {
+        listener,
+        chain: chain.clone(),
+        leaf_seed,
+        names: names.clone(),
+        use_fallback,
+        reply,
+        expect_connections,
+    }
+    let thread = match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, run_test_server) {
+        .Ok(thread) => thread,
+        .Err(spawn_failure) => {
+            let std.sys.Thread.SpawnError { arg: dropped_task, .. } = move spawn_failure
+            std.sys.Net.close_quiet(move dropped_task.listener)
+            fail MatrixError.Setup
+        },
+    }
+    TestServer { origin, thread }
+}
+
+priv fn finish_test_server(move server: TestServer) -> ServerRecord {
+    std.sys.Thread.join(move server.thread)
+}
+
+priv fn make_request(method: TransportMethod, origin: str, path: str, move headers: Vec<TransportHeader>, body: str, timeout_ms: u64, max_response_bytes: u64) -> TransportRequest {
+    TransportRequest {
+        method,
+        endpoint: TransportEndpoint { origin: origin.clone(), path: path.clone() },
+        headers,
+        body: body.clone(),
+        timeout_ms,
+        max_response_bytes,
+    }
+}
+
+// ---- matrix cases ----
+
+test "matrix: valid chain and hostname complete one bounded exchange" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x10, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let body = "{\"ok\":true}"
+        let raw = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n${body}"
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply(raw, false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Response(response) => {
+                assert response.status == 200
+                assert response.body == body
+            },
+            .Failed(_) => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.len() == 1
+        let captured = std.text.from_utf8_slice(record.requests[0]) ?? ""
+        assert captured.starts_with("GET /v1/models HTTP/1.1\r\n")
+        assert captured.contains("Host: localhost:")
+        assert captured.contains("Authorization: Bearer matrix-canary-secret")
+    }
+}
+
+test "matrix: wrong host certificate is rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x12, "localhost", .Some("other.test"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["other.test"], true, reply("", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Failed(.TlsRejected { reason }) => assert reason == TLS_REASON_HOST_MISMATCH,
+            _ => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: expired certificate is rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x14, "localhost", .Some("localhost"), "240101000000Z", "250101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Failed(.TlsRejected { reason }) => assert reason == TLS_REASON_EXPIRED,
+            _ => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: untrusted root is rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x16, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let other = make_chain(0x20, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([other.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            // AWS-LC reports this path generically (the untrusted intermediate is
+            // present but unusable), not as UnknownIssuer; assert the stable code.
+            .Failed(.TlsRejected { reason }) => assert reason == TLS_REASON_CERT,
+            _ => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: incomplete chain is rejected" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x18, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone()], chain.leaf_seed, ["localhost"], true, reply("", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Failed(.TlsRejected { reason }) => assert reason == TLS_REASON_UNKNOWN_ISSUER,
+            _ => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: SNI selects the named identity" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x1a, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        // SNI "localhost" matches the only identity even without a fallback.
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], false, reply("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        assert outcome is .Response(_)
+        assert record.connections == 1
+    }
+}
+
+test "matrix: IP literal origins send no SNI" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x1c, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        // Identity named for a DNS name only, no fallback: an IP literal sends no
+        // SNI, so the server refuses with unrecognized_name before any request.
+        let server = start_test_server("127.0.0.1", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], false, reply("", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Failed(_) => (),
+            .Response(_) => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: plain HTTP peers fail typed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x1e, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [], [0u8; 32], [], true, reply("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n", true, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Failed(.TlsRejected { .. }) => (),
+            .Failed(.Io) => (),
+            _ => assert false,
+        }
+        assert record.connections == 1
+    }
+}
+
+test "matrix: same origin redirects are returned unfollowed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x30, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 301 Moved\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Response(response) => assert response.status == 301,
+            .Failed(_) => assert false,
+        }
+        assert record.connections == 1
+    }
+}
+
+test "matrix: cross origin redirects are returned unfollowed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x32, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 302 Found\r\nlocation: https://elsewhere.test/x\r\ncontent-length: 0\r\n\r\n", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Response(response) => assert response.status == 302,
+            .Failed(_) => assert false,
+        }
+        assert record.connections == 1
+        assert record.requests.len() == 1
+    }
+}
+
+test "matrix: malformed response headers fail typed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x34, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\nBad Header Name: x\r\ncontent-length: 0\r\n\r\n", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.MalformedResponse { reason }) => assert reason == "malformed header name",
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: oversized response bodies are refused before buffering" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x36, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-length: 999999\r\n\r\npartial", false, 0, true), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 1024)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.ResponseTooLarge { limit }) => assert limit == 1024,
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: chunked bodies decode within bounds and reject oversize" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x38, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        match outcome {
+            .Response(response) => assert response.body == "hello world",
+            .Failed(_) => assert false,
+        }
+        assert record.connections == 1
+
+        let over = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n400\r\n", false, 0, true), 1)?
+        let request2 = make_request(.Get, over.origin, "/v1/models", [], "", 5000, 256)
+        let outcome2 = https_send(request2, over.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move over)
+        match outcome2 {
+            .Failed(.ResponseTooLarge { limit }) => assert limit == 256,
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: compressed responses are refused" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x3a, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\r\nxx", false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.MalformedResponse { reason }) => assert reason == "unsupported content-encoding",
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: slow responses trip the request deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x3c, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false, 700, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 250, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.Timeout { timeout_ms }) => assert timeout_ms == 250,
+            _ => assert false,
+        }
+    }
+}
+
+priv fn connect_fill(peer: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let started = std.sys.Net.connect_start(peer) catch {
+        error => {
+            let _ = error
+            return .None
+        },
+    }
+    match started {
+        .Connected { fd } => .Some(fd),
+        .InProgress { fd } => .Some(fd),
+    }
+}
+
+test "matrix: slow connects trip the connect deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let roots = make_roots([])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        // Saturate a tiny accept queue so further connects cannot complete and the
+        // engine's connect phase runs into its deadline. If the local stack queues
+        // differently, the TLS handshake still stalls without an accepting server,
+        // so the typed outcome is a bounded Timeout (or Io on an immediate refusal).
+        let resolved = std.sys.Dns.resolve("localhost") catch {
+            error => {
+                let _ = error
+                fail MatrixError.Setup
+            },
+        }
+        let addresses = std.sys.SocketAddr.from_dns(resolved, 0) catch {
+            error => {
+                let _ = error
+                fail MatrixError.Setup
+            },
+        }
+        let .Some(bind_addr) = addresses.get_view(0) else {
+            fail MatrixError.Setup
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1, v6_only: .None }) catch {
+            error => {
+                let _ = error
+                fail MatrixError.Setup
+            },
+        }
+        let port = std.sys.Net.local_port(listener) catch {
+            error => {
+                let _ = error
+                std.sys.Net.close_quiet(move listener)
+                fail MatrixError.Setup
+            },
+        }
+        let origin = "https://localhost:${port}"
+        let peer = std.sys.SocketAddr.with_port(bind_addr, port)
+        let .Some(fill_one) = connect_fill(peer) else {
+            std.sys.Net.close_quiet(move listener)
+            fail MatrixError.Setup
+        }
+        let .Some(fill_two) = connect_fill(peer) else {
+            std.sys.Net.close_quiet(move fill_one)
+            std.sys.Net.close_quiet(move listener)
+            fail MatrixError.Setup
+        }
+        let request = make_request(.Get, origin, "/v1/models", [], "", 250, 65536)
+        let outcome = https_send(request, origin, "matrix-canary-secret", roots, cancel, test_now())
+        std.sys.Net.close_quiet(move fill_two)
+        std.sys.Net.close_quiet(move fill_one)
+        std.sys.Net.close_quiet(move listener)
+        match outcome {
+            .Failed(.Timeout { .. }) => (),
+            .Failed(.Io) => (),
+            _ => assert false,
+        }
+    }
+}
+
+priv struct CancelTask {
+    flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_cancel_signal(move task: CancelTask) -> () needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(150))
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(task.flag) { inner => std.sync.Atomic.store(inner, true, std.sync.Ordering.SeqCst) }
+    std.sync.Shared.release_atomic(move task.flag)
+}
+
+test "matrix: cancellation aborts promptly and is typed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x3e, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false, 700, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let signal = std.sync.Shared.share<std.sync.Atomic<bool>>(cancel)
+        let signal_thread = match std.sys.Thread.spawn(CancelTask { flag: signal }, std.sys.Thread.Options {}, run_cancel_signal) {
+            .Ok(thread) => thread,
+            .Err(spawn_failure) => {
+                let std.sys.Thread.SpawnError { arg: dropped_task, .. } = move spawn_failure
+                std.sync.Shared.release_atomic(move dropped_task.flag)
+                let _ = finish_test_server(move server)
+                fail MatrixError.Setup
+            },
+        }
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = std.sys.Thread.join(move signal_thread)
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.Cancelled) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: abrupt truncation mid body fails typed" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x40, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort", false, 0, true), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Failed(.Io) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "matrix: API status classes reach the caller unmodified" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x42, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let cases = ["401 Unauthorized", "403 Forbidden", "429 Too Many", "500 Server Error"]
+        for status_line in cases {
+            let raw = "HTTP/1.1 ${status_line}\r\ncontent-length: 0\r\n\r\n"
+            let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply(raw, false, 0, false), 1)?
+            let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+            let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+            let record = finish_test_server(move server)
+            match outcome {
+                .Response(response) => {
+                    let expected: u64 = if status_line.starts_with("401") {
+                        401
+                    } else if status_line.starts_with("403") {
+                        403
+                    } else if status_line.starts_with("429") {
+                        429
+                    } else {
+                        500
+                    }
+                    assert response.status == expected
+                },
+                .Failed(_) => assert false,
+            }
+            assert record.connections == 1
+        }
+    }
+}
+
+test "matrix: malformed JSON bodies arrive intact for upper layer classification" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x44, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let body = "{\"broken\":"
+        let raw = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n${body}"
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply(raw, false, 0, false), 1)?
+        let request = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let _ = finish_test_server(move server)
+        match outcome {
+            .Response(response) => assert response.body == body,
+            .Failed(_) => assert false,
+        }
+    }
+}
+
+priv fn one_exchange(origin: str, roots: std.sync.Shared<tls.TrustStore>, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let request = make_request(.Get, origin, "/v1/systemone", [], "{}", 5000, 65536)
+    let outcome = https_send(request, origin, "matrix-canary-secret", roots, cancel, test_now())
+    outcome is .Response(_)
+}
+
+test "matrix: concurrent exchanges each perform exactly one request" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x46, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let raw = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply(raw, false, 0, false), 4)?
+        let origin = server.origin.clone()
+        let all_ok = true
+        scope {
+            let first = fork { one_exchange(origin, roots, cancel) }
+            let second = fork { one_exchange(origin, roots, cancel) }
+            let third = fork { one_exchange(origin, roots, cancel) }
+            let fourth = fork { one_exchange(origin, roots, cancel) }
+            let ok_first = std.tasks.Task.join_ok(move first)
+            let ok_second = std.tasks.Task.join_ok(move second)
+            let ok_third = std.tasks.Task.join_ok(move third)
+            let ok_fourth = std.tasks.Task.join_ok(move fourth)
+            all_ok = ok_first && ok_second && ok_third && ok_fourth
+        }
+        let record = finish_test_server(move server)
+        assert all_ok
+        assert record.connections == 4
+        assert record.requests.len() == 4
+    }
+}
+
+test "matrix: allowlist and request rejections perform zero network work" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x48, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("", false, 0, false), 0)?
+
+        let wrong = make_request(.Get, server.origin, "/v1/models", [], "", 5000, 65536)
+        let outcome = https_send(wrong, "https://elsewhere.test", "matrix-canary-secret", roots, cancel, test_now())
+        match outcome {
+            .Failed(.InvalidEndpoint { reason }) => assert reason == "origin not allowlisted",
+            _ => assert false,
+        }
+
+        let smuggle_headers: Vec<TransportHeader> = []
+        smuggle_headers.push(TransportHeader { name: "Authorization", value: "Bearer smuggled" })
+        let smuggle = make_request(.Get, server.origin, "/v1/models", smuggle_headers, "", 5000, 65536)
+        let outcome2 = https_send(smuggle, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        match outcome2 {
+            .Failed(.RequestRejected { reason }) => assert reason == "reserved header",
+            _ => assert false,
+        }
+
+        let inject_headers: Vec<TransportHeader> = []
+        inject_headers.push(TransportHeader { name: "x-note", value: "a\r\nx-evil: b" })
+        let inject = make_request(.Get, server.origin, "/v1/models", inject_headers, "", 5000, 65536)
+        let outcome3 = https_send(inject, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        match outcome3 {
+            .Failed(.RequestRejected { reason }) => assert reason == "invalid header",
+            _ => assert false,
+        }
+
+        let record = finish_test_server(move server)
+        assert record.connections == 0
+        assert record.requests.is_empty()
+    }
+}
+
+test "matrix: request offers no Accept-Encoding and the canary stays on the wire only" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let chain = make_chain(0x4a, "localhost", .Some("localhost"), "260101000000Z", "360101000000Z")
+        let roots = make_roots([chain.root_der.clone()])
+        defer std.sync.Shared.release<tls.TrustStore>(move roots)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let server = start_test_server("localhost", [chain.leaf_der.clone(), chain.inter_der.clone()], chain.leaf_seed, ["localhost"], true, reply("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false, 0, false), 1)?
+        let request = make_request(.Post, server.origin, "/v1/systemone", [], "{\"state\":\"x\"}", 5000, 65536)
+        let outcome = https_send(request, server.origin, "matrix-canary-secret", roots, cancel, test_now())
+        let record = finish_test_server(move server)
+        assert outcome is .Response(_)
+        let captured = std.text.from_utf8_slice(record.requests[0]) ?? ""
+        assert captured.contains("Authorization: Bearer matrix-canary-secret")
+        assert !std.text.ascii_lower_str(captured).contains("accept-encoding")
+        assert captured.contains("content-length: 13")
+    }
+}

@@ -1,0 +1,52 @@
+namespace bloodjev
+
+priv fn auth_login_preflight() -> Result<(), CredentialError> {
+    .Err(.LiveGateClosed)
+}
+
+priv fn normalized_secret_input(text: str) -> str {
+    if text.ends_with("\r\n") {
+        text[..text.len() - 2].clone()
+    } else if text.ends_with("\n") {
+        text[..text.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn read_secret_pipe() -> Result<Secret, CredentialError> needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.with_capacity(128)
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(1)
+        let count = std.sys.Stdio.read_in(mut chunk) catch {
+            _ => return .Err(.InputUnavailable),
+        }
+        if count == 0 {
+            break
+        }
+        if input.len() + chunk.len() > MAX_CREDENTIAL_BYTES + 2 {
+            return .Err(.InputTooLarge { limit: MAX_CREDENTIAL_BYTES })
+        }
+        input.push_bytes(chunk.view_of())
+    }
+    let text = input.to_str() catch {
+        _ => return .Err(.InvalidSecret),
+    }
+    secret_from_text(normalized_secret_input(text))
+}
+
+priv fn read_secret_stdin() -> Result<Secret, CredentialError> needs { std.sys.Stdio, std.sys.Tty } {
+    let input = std.sys.Tty.prompt_no_echo("", MAX_CREDENTIAL_BYTES) catch {
+        error => {
+            match error.kind {
+                .Other { code } if code == std.os.ENOTTY => return read_secret_pipe(),
+                .Invalid => return .Err(.InputTooLarge { limit: MAX_CREDENTIAL_BYTES }),
+                _ => return .Err(.InputUnavailable),
+            }
+        },
+    }
+    let text = input.to_str() catch {
+        _ => return .Err(.InvalidSecret),
+    }
+    secret_from_text(normalized_secret_input(text))
+}

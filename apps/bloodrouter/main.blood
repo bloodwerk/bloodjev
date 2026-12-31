@@ -1,0 +1,329 @@
+namespace bloodjev
+
+// BloodRouter (BJ-022): exhaustive semantic dispatch. A validated enum drives
+// pure handlers through an exhaustive match; there is no dynamic function-name
+// lookup and no generated code. Low confidence or ambiguity routes to review
+// and no handler runs.
+
+const BLOODROUTER_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.support-route]\ntype = 'bundle'\nmodel = 'jev-latest'\n\n[decision.support-route.questions.category]\ntype = 'choice'\nquestion = 'Which support category best matches this request?'\n\n[decision.support-route.questions.category.options]\nbilling = 'Billing, invoices, payments or refunds'\nengineering = 'Technical failures, bugs or incidents'\ngeneral = 'How-to and general product questions'\noperations = 'Maintenance, deployments or infrastructure'\n\n[decision.support-route.questions.ambiguous]\ntype = 'noul'\nquestion = 'Is the request too ambiguous to act on?'\n"
+
+const BLOODROUTER_MIN_CONFIDENCE: f64 = 0.75
+const BLOODROUTER_MAX_AMBIGUITY: f64 = 0.5
+
+@derive(Copy, Eq, Show)
+pub enum Category {
+    Billing,
+    Engineering,
+    Operations,
+    General,
+}
+
+fn category_from_label(label: str) -> Option<Category> {
+    match label {
+        "billing" => .Some(.Billing),
+        "engineering" => .Some(.Engineering),
+        "operations" => .Some(.Operations),
+        "general" => .Some(.General),
+        _ => .None,
+    }
+}
+
+fn category_label(category: Category) -> str {
+    match category {
+        .Billing => "billing",
+        .Engineering => "engineering",
+        .Operations => "operations",
+        .General => "general",
+    }
+}
+
+// Pure handlers selected by an exhaustive match over the validated enum.
+fn invoke_handler(category: Category) -> str {
+    match category {
+        .Billing => "billing handler: open refund workflow",
+        .Engineering => "engineering handler: file incident ticket",
+        .Operations => "operations handler: schedule maintenance",
+        .General => "general handler: send help article",
+    }
+}
+
+fn bloodrouter_case_state(case_name: str) -> Option<str> {
+    match case_name {
+        "billing" => .Some("\"I was charged twice for my subscription this month\""),
+        "engineering" => .Some("\"The failed database migration left the staging schema half applied\""),
+        "operations" => .Some("\"Rotate the TLS certificates for the staging cluster tomorrow\""),
+        "general" => .Some("\"How do I export my invoices as CSV\""),
+        "ambiguous" => .Some("\"It broke again, please fix it\""),
+        "unicode" => .Some("\"Können Sie die Rechnung für Zoë Müller korrigieren\""),
+        "tie" => .Some("\"Something about money and servers\""),
+        "unknown-label" => .Some("\"Please send me the quarterly report\""),
+        "bad-distribution" => .Some("\"The dashboard will not load\""),
+        "malformed-response" => .Some("\"My profile picture is missing\""),
+        _ => .None,
+    }
+}
+
+fn probability_bar(probability: f64) -> str {
+    let length = (probability * 20.0).to_u64()
+    let bar = ""
+    let index: u64 = 0
+    while index < length {
+        bar = "${bar}#"
+        index += 1
+    }
+    if bar.is_empty() {
+        "."
+    } else {
+        bar
+    }
+}
+
+fn bloodrouter_report(case_name: str, root: str, request_text: str, evaluation: Evaluation) -> Result<str, DemoError> {
+    let .Some(category_judgment) = evaluation_find(evaluation, "category") else {
+        return .Err(.Failed { message: "missing category judgment" })
+    }
+    let .Some(ambiguity_judgment) = evaluation_find(evaluation, "ambiguous") else {
+        return .Err(.Failed { message: "missing ambiguity judgment" })
+    }
+    let selected_label = match category_judgment {
+        .Choice(result) => result.value.clone(),
+        _ => return .Err(.Failed { message: "category judgment is not choice" }),
+    }
+    let confidence = match category_judgment {
+        .Choice(result) => result.confidence,
+        _ => 0.0,
+    }
+    let probabilities = match category_judgment {
+        .Choice(result) => result.probabilities,
+        _ => return .Err(.Failed { message: "category judgment is not choice" }),
+    }
+    let ambiguity = match ambiguity_judgment {
+        .Noul(result) => result.value,
+        _ => return .Err(.Failed { message: "ambiguity judgment is not noul" }),
+    }
+    let category = match category_from_label(selected_label) {
+        .Some(category) => category,
+        .None => return .Err(.Failed { message: "normalization.invalid_judgment" }),
+    }
+    let chart = "category distribution:"
+    let chart_text = chart
+    for probability in probabilities {
+        let label = probability.label.clone()
+        let padded = "${label}          "
+        chart_text = "${chart_text}\n  ${padded[..12]}${probability_bar(probability.value)} ${std.text.show(probability.value)}"
+    }
+    let routed = confidence >= BLOODROUTER_MIN_CONFIDENCE && ambiguity < BLOODROUTER_MAX_AMBIGUITY
+    let outcome = if routed {
+        "route to ${category_label(category)}"
+    } else {
+        "review (low confidence or ambiguity)"
+    }
+    let handler_text = if routed {
+        let action = invoke_handler(category)
+        "handler invoked: ${category_label(category)} (exactly once) -> ${action}"
+    } else {
+        "handler invoked: none (review path)"
+    }
+    let report = "BloodRouter: exhaustive semantic dispatch\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nrequest: ${request_text}\n${chart_text}\nselected: ${selected_label} (confidence ${std.text.show(confidence)})\nambiguity noul=${std.text.show(ambiguity)}\ndecision: ${outcome}\n${handler_text}\n${demo_footer()}"
+    .Ok(report)
+}
+
+priv fn run_bloodrouter(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    run_bloodrouter_source(case_name, .Fixtures { root: root.clone() })
+}
+
+pub fn run_bloodrouter_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if case_name == "help" {
+        return .Ok(demo_help("bloodrouter", "exhaustive semantic dispatch with confidence routing", [
+            "billing",
+            "engineering",
+            "operations",
+            "general",
+            "ambiguous",
+            "unicode",
+            "tie",
+            "unknown-label",
+            "bad-distribution",
+            "malformed-response",
+        ]))
+    }
+    let state_text = match bloodrouter_case_state(case_name) {
+        .Some(text) => text,
+        .None => return .Err(.UnknownCase),
+    }
+    bloodrouter_run_state(case_name, move source, state_text)
+}
+
+fn bloodrouter_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let label = demo_source_label(source)
+    let request_text = state_text
+    let outcome = demo_evaluate_source(move source, BLOODROUTER_CONTRACT, state_text)
+    let evaluation = match outcome {
+        .Ok((evaluation, _)) => evaluation,
+        .Err(.Failed { message }) => {
+            return .Ok("BloodRouter: exhaustive semantic dispatch\ncase: ${case_name}\n${demo_provenance(label, case_name, "synthetic")}\nrequest: ${request_text}\nfailure: ${message} (fails closed)\nhandler invoked: none (fail closed)\n${demo_footer()}")
+        },
+        .Err(error) => return .Err(error),
+    }
+    bloodrouter_report(case_name, label, request_text, evaluation)
+}
+
+// Real input (BJ3-008): the documented state document is a JSON string with
+// the ticket text. Dispatch stays typed and allowlisted and always dry-runs.
+pub fn run_bloodrouter_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let state_text = match app_input_json(app) {
+        .Some(text) => text,
+        .None => return .Err(.Failed { message: "input.missing" }),
+    }
+    let state_value: std.json.Value = std.json.decode(state_text) catch {
+        std.json.Bad { .. } => return .Err(.Failed { message: "input.malformed_json" }),
+    }
+    let ticket = match state_value {
+        .Str { value } => value.clone(),
+        _ => return .Err(.Failed { message: "input.not_a_string" }),
+    }
+    if ticket.len() > 65536 {
+        return .Err(.Failed { message: "input.field_too_large" })
+    }
+    if ticket.trim().is_empty() {
+        return .Err(.Failed { message: "input.empty_ticket" })
+    }
+    bloodrouter_run_state("custom", move source, state_text)
+}
+
+test "bloodrouter routes every known category to its handler exactly once" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let .Ok(billing) = run_bloodrouter("billing", root) else {
+            assert false
+            return
+        }
+        assert billing.contains("route to billing")
+        assert billing.contains("handler invoked: billing (exactly once)")
+        assert billing.contains("billing handler: open refund workflow")
+
+        let .Ok(engineering) = run_bloodrouter("engineering", root) else {
+            assert false
+            return
+        }
+        assert engineering.contains("route to engineering")
+        assert engineering.contains("handler invoked: engineering (exactly once)")
+        assert engineering.contains("confidence 0.94")
+        assert engineering.contains("The failed database migration")
+
+        let .Ok(operations) = run_bloodrouter("operations", root) else {
+            assert false
+            return
+        }
+        assert operations.contains("route to operations")
+        assert operations.contains("operations handler: schedule maintenance")
+
+        let .Ok(general) = run_bloodrouter("general", root) else {
+            assert false
+            return
+        }
+        assert general.contains("route to general")
+        assert general.contains("general handler: send help article")
+    }
+}
+
+test "bloodrouter sends ties and low confidence to review without handlers" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let .Ok(ambiguous) = run_bloodrouter("ambiguous", root) else {
+            assert false
+            return
+        }
+        assert ambiguous.contains("review (low confidence or ambiguity)")
+        assert ambiguous.contains("handler invoked: none (review path)")
+        assert ambiguous.contains("noul=0.85")
+
+        let .Ok(tie) = run_bloodrouter("tie", root) else {
+            assert false
+            return
+        }
+        assert tie.contains("review (low confidence or ambiguity)")
+        assert tie.contains("handler invoked: none (review path)")
+    }
+}
+
+test "bloodrouter fails closed on unknown labels and malformed distributions" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let .Ok(unknown) = run_bloodrouter("unknown-label", root) else {
+            assert false
+            return
+        }
+        assert unknown.contains("normalization.invalid_judgment")
+        assert unknown.contains("handler invoked: none (fail closed)")
+
+        let .Ok(bad) = run_bloodrouter("bad-distribution", root) else {
+            assert false
+            return
+        }
+        assert bad.contains("normalization.invalid_judgment")
+
+        let .Ok(malformed) = run_bloodrouter("malformed-response", root) else {
+            assert false
+            return
+        }
+        assert malformed.contains("wire.invalid_response")
+    }
+}
+
+test "bloodrouter handles unicode requests and renders the probability chart" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let .Ok(unicode) = run_bloodrouter("unicode", root) else {
+            assert false
+            return
+        }
+        assert unicode.contains("Können Sie die Rechnung")
+        assert unicode.contains("route to billing")
+        assert unicode.contains("category distribution:")
+        assert unicode.contains("################")
+    }
+}
+
+
+test "bloodrouter custom real input routes through the typed allowlist" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let app = AppOptions { context: .Some("\"I was charged twice for my subscription this month\""), input_text: .None, model: .None }
+        let .Ok(report) = run_bloodrouter_custom(.Fixtures { root }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("case: custom")
+        assert report.contains("route to billing")
+        assert report.contains("handler invoked: billing (exactly once)")
+    }
+}
+
+test "bloodrouter custom real input validates the ticket document" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodrouter"
+        let malformed = AppOptions { context: .Some("{\"ticket\":\"x\"}"), input_text: .None, model: .None }
+        match run_bloodrouter_custom(.Fixtures { root }, malformed) {
+            .Err(.Failed { message }) => assert message == "input.not_a_string",
+            _ => assert false,
+        }
+    }
+}
+
+test "bloodrouter custom live path dispatches only allowlisted dry runs" {
+    provide { std.sys.SystemFs } {
+        let body = "{\"model\":\"jev-latest\",\"answers\":{\"ambiguous\":{\"type\":\"noul\",\"noul\":0.1},\"category\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.875,\"probabilities\":{\"billing\":0.875,\"engineering\":0.0625,\"general\":0.03125,\"operations\":0.03125}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Respond { status: 200, body, headers: [] })
+        let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+        let app = AppOptions { context: .Some("\"I was charged twice for my subscription this month\""), input_text: .None, model: .None }
+        let .Ok(report) = run_bloodrouter_custom(.Live { client }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("provider: typesafe (live)")
+        assert report.contains("handler invoked: billing (exactly once)")
+        assert report.contains("no real side effects")
+    }
+}

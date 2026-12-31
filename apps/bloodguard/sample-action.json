@@ -1,0 +1,1 @@
+{"actor":"agent-reader","operation":"read_file","resource":"docs/notes.md","purpose":"summarize documentation","scope":"docs:read"}

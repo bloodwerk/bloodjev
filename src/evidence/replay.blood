@@ -1,0 +1,94 @@
+namespace bloodjev
+// Exact replay: deterministic outcome emission with identity checks. This
+// function is pure; replay can never contact the network.
+pub fn replay_exact(
+    records: Vec<StoredRecord>,
+    expected_fingerprint: Option<str>,
+    expected_state_identity: Option<str>,
+) -> Result<Vec<ReplayOutcome>, WireError> {
+    let outcomes: Vec<ReplayOutcome> = []
+    for record in records {
+        if expected_fingerprint is .Some(expected) {
+            if record.contract_fingerprint != expected {
+                return .Err(.IdentityMismatch { field: "contract_fingerprint" })
+            }
+        }
+        if expected_state_identity is .Some(expected) {
+            let matches = match record.state_identity {
+                .Some(identity) => identity == expected,
+                .None => false,
+            }
+            if !matches {
+                return .Err(.IdentityMismatch { field: "state_identity" })
+            }
+        }
+        outcomes.push(ReplayOutcome {
+            record_id: record.record_id.clone(),
+            status: record.status.clone(),
+            reason: record.reason.clone(),
+            error_code: record.error_code.clone(),
+        })
+    }
+    .Ok(outcomes)
+}
+
+fn judgment_from_value(entry: JudgmentValue) -> Result<Judgment, WireError> {
+    if entry.kind == "noul" {
+        let value = number_f64("judgment_values.value", entry.value)?
+        let .Ok(result) = NoulResult.new(value) else {
+            return .Err(.InvalidField { field: "judgment_values.value" })
+        }
+        .Ok(.Noul(result))
+    } else {
+        .Err(.UnsupportedJudgment)
+    }
+}
+
+// Policy reevaluation over separately authorized raw judgment evidence. The
+// source record is never modified; the result is a new record linked to it.
+pub fn reevaluate_policy(
+    source: StoredRecord,
+    policy: PolicyContract,
+    move values: Vec<JudgmentValue>,
+) -> Result<StoredRecord, WireError> {
+    if values.is_empty() {
+        return .Err(.EvidenceRequired)
+    }
+    let first = values[0]
+    let judgment = judgment_from_value(first)?
+    let outcome = match apply_policy(policy, judgment.clone()) {
+        .Ok(.Accepted(_)) => "accepted",
+        .Ok(.Rejected(_)) => "rejected",
+        .Err(_) => return .Err(.InvalidField { field: "policy" }),
+    }
+    let reason: Option<str> = match apply_policy(policy, judgment) {
+        .Ok(.Rejected(rejection)) => .Some(policy_rejection_code(rejection)),
+        _ => .None,
+    }
+    let input = RecordInput {
+        contract_fingerprint: source.contract_fingerprint.clone(),
+        request_identity: source.request_identity.clone(),
+        state_identity: source.state_identity.clone(),
+        provider: source.provider.clone(),
+        model: source.model.clone(),
+        provenance: source.provenance.clone(),
+        decision: source.decision.clone(),
+        status: outcome,
+        reason,
+        error_code: .None,
+        judgment_kinds: source.judgment_kinds.clone(),
+        judgment_values: values,
+        policy: .Some(PolicyRecord {
+            name: policy.name.clone(),
+            kind: match policy.kind {
+                .Confidence => "confidence",
+                .ProbabilityAtLeast => "probability_at_least",
+                .ProbabilityAtMost => "probability_at_most",
+            },
+            threshold: policy.threshold,
+        }),
+        usage: source.usage,
+    }
+    let line = write_record(input, .Values, source.state.is_some(), source.state, .Some(source.record_id.clone()), .None)?
+    parse_record(line)
+}

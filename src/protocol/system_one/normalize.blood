@@ -1,0 +1,43 @@
+namespace bloodjev
+// ---------------------------------------------------------------------------
+// Contract content bridge
+// ---------------------------------------------------------------------------
+
+pub fn content_to_value(content: Content) -> Result<std.json.Value, std.json.Bad> fails { std.json.Bad } {
+    let writer = std.json.Writer.new()
+    write_content(mut writer, content)?
+    let value: std.json.Value = std.json.decode(writer.finish())?
+    .Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Normalization into domain results (malformed distributions fail closed)
+// ---------------------------------------------------------------------------
+
+pub fn normalize_answer(question: WireQuestion, move answer: WireAnswer) -> Result<Judgment, JudgmentError> {
+    match move answer.value {
+        .Noul { value } => {
+            let result = NoulResult.new(value)?
+            .Ok(.Noul(result))
+        },
+        .Choice { value, confidence, probabilities } => {
+            let .Choice { entries } = question.criteria else {
+                return .Err(.UnsupportedAnswer)
+            }
+            let labels: Vec<str> = []
+            for entry in entries {
+                labels.push(entry.label.clone())
+            }
+            let result = ChoiceResult.new(value, confidence, probabilities, labels.view_of())?
+            .Ok(.Choice(result))
+        },
+        .Score { value, confidence, legend, probabilities } => {
+            let result = ScoreResult.new(value, confidence, probabilities, legend)?
+            .Ok(.Score(result))
+        },
+        .Box { coords, confidence } => {
+            let result = BoxResult.new(coords.top, coords.bottom, coords.left, coords.right, confidence)?
+            .Ok(.Box(result))
+        },
+    }
+}

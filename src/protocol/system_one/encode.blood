@@ -1,0 +1,218 @@
+namespace bloodjev
+pub fn SystemOneRequest.new(
+    move model: Option<str>,
+    move state: std.json.Value,
+    move questions: Vec<WireQuestion>,
+    move assets: Vec<WireAsset>,
+    long_context: bool,
+) -> Result<SystemOneRequest, WireError> {
+    match state {
+        .Str { .. } => (),
+        .List { .. } => (),
+        .Object { .. } => (),
+        _ => return .Err(.UnsupportedState),
+    }
+    check_depth(state, 1)?
+    if model is .Some(name) {
+        if name.trim().is_empty() {
+            return .Err(.EmptyField { field: "model" })
+        }
+    }
+    if questions.is_empty() {
+        return .Err(.MissingField { field: "questions" })
+    }
+    if questions.len() > MAX_QUESTIONS {
+        return .Err(.TooManyQuestions { limit: MAX_QUESTIONS })
+    }
+    if assets.len() > MAX_QUESTIONS {
+        return .Err(.TooManyAssets { limit: MAX_QUESTIONS })
+    }
+    let validated: Vec<WireQuestion> = []
+    for question in questions {
+        validated.push(validate_question(question.clone())?)
+    }
+    std.sort.sort_by_key(mut validated, |question| -> str { question.name.clone() })
+    let seen: Vec<str> = []
+    for question in validated {
+        if seen.contains(question.name.clone()) {
+            return .Err(.DuplicateField { field: "questions.${question.name}" })
+        }
+        seen.push(question.name.clone())
+    }
+    let validated_assets: Vec<WireAsset> = []
+    for asset in assets {
+        validated_assets.push(validate_asset(asset.clone())?)
+    }
+    std.sort.sort_by_key(mut validated_assets, |asset| -> str { asset.name.clone() })
+    let seen_assets: Vec<str> = []
+    for asset in validated_assets {
+        if seen_assets.contains(asset.name.clone()) {
+            return .Err(.DuplicateField { field: "assets.${asset.name}" })
+        }
+        seen_assets.push(asset.name.clone())
+    }
+    .Ok(SystemOneRequest {
+        model,
+        state,
+        questions: validated,
+        assets: validated_assets,
+        long_context,
+    })
+}
+
+pub fn find_question(request: SystemOneRequest, name: str) -> Option<WireQuestion> {
+    for question in request.questions {
+        if question.name == name {
+            return .Some(question.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Request encoding
+// ---------------------------------------------------------------------------
+
+fn write_json_value(mut writer: std.json.Writer, field: str, value: std.json.Value) -> Result<(), WireError> {
+    match value {
+        .Null => writer.null(),
+        .Bool { value: flag } => writer.bool(flag),
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+            if !std.f64.is_finite(parsed) {
+                return .Err(.NonFiniteNumber { field: field.clone() })
+            }
+            writer.raw(number.text) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+        },
+        .Str { value: text } => writer.str(text),
+        .List { items } => {
+            writer.begin_array()
+            let index: u64 = 0
+            while index < items.len() {
+                write_json_value(mut writer, field, items[index])?
+                index += 1
+            }
+            writer.end_array()
+        },
+        .Object { keys, values } => {
+            writer.begin_object()
+            let index: u64 = 0
+            while index < keys.len() {
+                writer.key(keys[index])
+                write_json_value(mut writer, field, values[index])?
+                index += 1
+            }
+            writer.end_object()
+        },
+    }
+    .Ok(())
+}
+
+fn write_criteria(mut writer: std.json.Writer, field: str, criteria: WireCriteria) -> Result<(), WireError> {
+    match criteria {
+        .None => (),
+        .Noul { true_value, false_value } => {
+            writer.key("criteria")
+            writer.begin_object()
+            if false_value is .Some(value) {
+                writer.key("false")
+                write_json_value(mut writer, "${field}.criteria.false", value)?
+            }
+            if true_value is .Some(value) {
+                writer.key("true")
+                write_json_value(mut writer, "${field}.criteria.true", value)?
+            }
+            writer.end_object()
+        },
+        .Choice { entries } => {
+            writer.key("criteria")
+            writer.begin_object()
+            for entry in entries {
+                writer.key(entry.label)
+                write_json_value(mut writer, "${field}.criteria.${entry.label}", entry.description)?
+            }
+            writer.end_object()
+        },
+        .Score { levels } => {
+            writer.key("criteria")
+            writer.begin_array()
+            let index: u64 = 0
+            for level in levels {
+                write_json_value(mut writer, "${field}.criteria[${index}]", level)?
+                index += 1
+            }
+            writer.end_array()
+        },
+    }
+    .Ok(())
+}
+
+fn write_question_body(mut writer: std.json.Writer, field: str, question: WireQuestion) -> Result<(), WireError> {
+    writer.begin_object()
+    match question.criteria {
+        .None => (),
+        _ => write_criteria(mut writer, field, question.criteria)?,
+    }
+    if question.instructions is .Some(value) {
+        writer.key("instructions")
+        write_json_value(mut writer, "${field}.instructions", value)?
+    }
+    writer.key("type")
+    writer.str(match question.kind {
+        .Noul => "noul",
+        .Choice => "choice",
+        .Score => "score",
+        .Box => "box",
+    })
+    writer.end_object()
+    .Ok(())
+}
+
+fn write_asset_body(mut writer: std.json.Writer, field: str, asset: WireAsset) -> Result<(), WireError> {
+    writer.begin_object()
+    writer.key("data_base64")
+    writer.str(asset.data_base64)
+    writer.key("format")
+    writer.str(asset.format)
+    writer.key("type")
+    writer.str("image")
+    writer.end_object()
+    .Ok(())
+}
+
+pub fn encode_request(request: SystemOneRequest) -> Result<str, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if !request.assets.is_empty() {
+        writer.key("assets")
+        writer.begin_object()
+        for asset in request.assets {
+            writer.key(asset.name)
+            write_asset_body(mut writer, "assets.${asset.name}", asset)?
+        }
+        writer.end_object()
+    }
+    if request.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("questions")
+    writer.begin_object()
+    for question in request.questions {
+        writer.key(question.name)
+        write_question_body(mut writer, "questions.${question.name}", question)?
+    }
+    writer.end_object()
+    writer.key("state")
+    write_json_value(mut writer, "state", request.state)?
+    writer.end_object()
+    let text = writer.finish()
+    if text.len() > MAX_REQUEST_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_REQUEST_BYTES })
+    }
+    .Ok(text)
+}

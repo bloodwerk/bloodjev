@@ -1,0 +1,666 @@
+namespace bloodjev
+
+// CLI_MAX_* bound every external input before any parsing or request work.
+const CLI_MAX_QUESTION_BYTES: u64 = 4096
+const CLI_MAX_CONTEXT_BYTES: u64 = 65536
+const CLI_MAX_INPUT_BYTES: u64 = 65536
+const CLI_MAX_CHOICE_BYTES: u64 = 256
+const CLI_MAX_CHOICES: u64 = 255
+const CLI_MAX_IMAGE_BYTES: u64 = 4194304
+
+fn empty_request(action: CliAction) -> CliRequest {
+    CliRequest {
+        action,
+        path: .None,
+        decision_name: .None,
+        provider: .None,
+        state_path: .None,
+        model: .None,
+        fixtures: .None,
+        record_path: .None,
+        case_name: .None,
+        contract_path: .None,
+        question: .None,
+        context_text: .None,
+        input_path: .None,
+        image_path: .None,
+        dir_path: .None,
+        profile_name: .None,
+        item_name: .None,
+        choices: [],
+        use_stdin: false,
+        live: false,
+        json_out: false,
+    }
+}
+
+fn parse_flags(args: [str], start: u64, action: CliAction, move path: Option<str>) -> Result<CliRequest, ()> {
+    let request = empty_request(action)
+    request.path = path
+    let index = start
+    while index < args.len() {
+        let flag = args[index]
+        if flag != "--provider" && flag != "--decision" && flag != "--state" && flag != "--model" && flag != "--fixtures" && flag != "--record" && flag != "--case" && flag != "--contract" {
+            return .Err(())
+        }
+        if index + 1 >= args.len() {
+            return .Err(())
+        }
+        let value = args[index + 1]
+        if value.trim().is_empty() {
+            return .Err(())
+        }
+        if flag == "--provider" {
+            if request.provider is .Some(_) {
+                return .Err(())
+            }
+            request.provider = .Some(value.clone())
+        }
+        if flag == "--decision" {
+            if request.decision_name is .Some(_) {
+                return .Err(())
+            }
+            request.decision_name = .Some(value.clone())
+        }
+        if flag == "--state" {
+            if request.state_path is .Some(_) {
+                return .Err(())
+            }
+            request.state_path = .Some(value.clone())
+        }
+        if flag == "--model" {
+            if request.model is .Some(_) {
+                return .Err(())
+            }
+            request.model = .Some(value.clone())
+        }
+        if flag == "--fixtures" {
+            if request.fixtures is .Some(_) {
+                return .Err(())
+            }
+            request.fixtures = .Some(value.clone())
+        }
+        if flag == "--record" {
+            if request.record_path is .Some(_) {
+                return .Err(())
+            }
+            request.record_path = .Some(value.clone())
+        }
+        if flag == "--case" {
+            if request.case_name is .Some(_) {
+                return .Err(())
+            }
+            request.case_name = .Some(value.clone())
+        }
+        if flag == "--contract" {
+            if request.contract_path is .Some(_) {
+                return .Err(())
+            }
+            request.contract_path = .Some(value.clone())
+        }
+        index += 2
+    }
+    .Ok(request)
+}
+
+// One value flag per request keeps duplicate and ambiguous input detectable at
+// the parser: every flag is single-use except the repeatable `--choice`.
+fn assign_value_flag(mut request: CliRequest, flag: str, value: str) -> Result<(), ()> {
+    if value.trim().is_empty() {
+        return .Err(())
+    }
+    if flag == "--question" {
+        if request.question is .Some(_) {
+            return .Err(())
+        }
+        if value.len() > CLI_MAX_QUESTION_BYTES {
+            return .Err(())
+        }
+        request.question = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--context" {
+        if request.context_text is .Some(_) {
+            return .Err(())
+        }
+        if value.len() > CLI_MAX_CONTEXT_BYTES {
+            return .Err(())
+        }
+        request.context_text = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--input" {
+        if request.input_path is .Some(_) {
+            return .Err(())
+        }
+        request.input_path = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--image" {
+        if request.image_path is .Some(_) {
+            return .Err(())
+        }
+        request.image_path = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--profile" {
+        if request.profile_name is .Some(_) {
+            return .Err(())
+        }
+        request.profile_name = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--name" {
+        if request.item_name is .Some(_) {
+            return .Err(())
+        }
+        request.item_name = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--provider" {
+        if request.provider is .Some(_) {
+            return .Err(())
+        }
+        request.provider = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--decision" {
+        if request.decision_name is .Some(_) {
+            return .Err(())
+        }
+        request.decision_name = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--state" {
+        if request.state_path is .Some(_) {
+            return .Err(())
+        }
+        request.state_path = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--model" {
+        if request.model is .Some(_) {
+            return .Err(())
+        }
+        request.model = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--case" {
+        if request.case_name is .Some(_) {
+            return .Err(())
+        }
+        request.case_name = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--record" {
+        if request.record_path is .Some(_) {
+            return .Err(())
+        }
+        request.record_path = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--fixtures" {
+        if request.fixtures is .Some(_) {
+            return .Err(())
+        }
+        request.fixtures = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--dir" {
+        if request.dir_path is .Some(_) {
+            return .Err(())
+        }
+        request.dir_path = .Some(value.clone())
+        return .Ok(())
+    }
+    if flag == "--choices" {
+        // Comma-separated form; `--choice` is the repeatable alternative for
+        // values containing commas. Mixing the two is ambiguous and refused.
+        if !request.choices.is_empty() {
+            return .Err(())
+        }
+        for piece in value.split(",") {
+            if piece.trim().is_empty() {
+                return .Err(())
+            }
+            if piece.len() > CLI_MAX_CHOICE_BYTES {
+                return .Err(())
+            }
+            for existing in request.choices {
+                if existing == piece {
+                    return .Err(())
+                }
+            }
+            request.choices.push(piece.clone())
+        }
+        return .Ok(())
+    }
+    if flag == "--choice" {
+        if value.len() > CLI_MAX_CHOICE_BYTES {
+            return .Err(())
+        }
+        for existing in request.choices {
+            if existing == value {
+                return .Err(())
+            }
+        }
+        request.choices.push(value.clone())
+        return .Ok(())
+    }
+    .Err(())
+}
+
+fn parse_command_flags(args: [str], start: u64, action: CliAction) -> Result<CliRequest, ()> {
+    let request = empty_request(action)
+    let saw_comma_choices = false
+    let saw_repeat_choices = false
+    let index = start
+    while index < args.len() {
+        let flag = args[index]
+        if flag == "--stdin" {
+            if request.use_stdin {
+                return .Err(())
+            }
+            request.use_stdin = true
+            index += 1
+            continue
+        }
+        if flag == "--live" {
+            if request.live {
+                return .Err(())
+            }
+            request.live = true
+            index += 1
+            continue
+        }
+        if flag == "--json" {
+            if request.json_out {
+                return .Err(())
+            }
+            request.json_out = true
+            index += 1
+            continue
+        }
+        if flag == "--choices" {
+            // Comma-separated form; `--choice` is the repeatable alternative for
+            // values containing commas. Mixing the two forms is ambiguous.
+            if saw_comma_choices || saw_repeat_choices {
+                return .Err(())
+            }
+            saw_comma_choices = true
+        }
+        if flag == "--choice" {
+            if saw_comma_choices {
+                return .Err(())
+            }
+            saw_repeat_choices = true
+        }
+        if index + 1 >= args.len() {
+            return .Err(())
+        }
+        assign_value_flag(mut request, flag, args[index + 1])?
+        index += 2
+    }
+    .Ok(request)
+}
+
+fn valid_provider_name(provider: str) -> bool {
+    provider == "fake" || provider == "fixture" || provider == "typesafe"
+}
+
+fn input_source_count(request: CliRequest) -> u64 {
+    let count = 0
+    if request.context_text is .Some(_) {
+        count += 1
+    }
+    if request.input_path is .Some(_) {
+        count += 1
+    }
+    if request.use_stdin {
+        count += 1
+    }
+    count
+}
+
+// Every command accepts a fixed flag set; anything else is a usage error rather
+// than silently ignored input, and quick commands accept exactly one input
+// source so `--context`, `--input` and `--stdin` can never collide.
+fn flags_allowed(action: CliAction, request: CliRequest) -> bool {
+    let allow_context = false
+    let allow_choices = false
+    let allow_image = false
+    let allow_name = false
+    let allow_dir = false
+    let allow_stdin = false
+    let allow_model = false
+    let allow_provider = false
+    let allow_profile = false
+    let allow_case = false
+    let allow_fixtures = false
+    let allow_record = false
+    match action {
+        .Ask | .Score => {
+            allow_context = true
+            allow_stdin = true
+            allow_model = true
+            allow_provider = true
+            allow_profile = true
+        },
+        .Classify => {
+            allow_context = true
+            allow_stdin = true
+            allow_choices = true
+            allow_provider = true
+            allow_profile = true
+        },
+        .Locate => {
+            allow_image = true
+            allow_model = true
+            allow_provider = true
+            allow_profile = true
+        },
+        .ModelsList => {
+            allow_provider = true
+            allow_profile = true
+        },
+        .Init => allow_dir = true,
+        .AuthLogin => {
+            allow_stdin = true
+            allow_profile = true
+        },
+        .AuthStatus | .AuthTest | .AuthLogout => allow_profile = true,
+        .ProfileCreate | .ProfileUse | .ProfileRemove => allow_name = true,
+        .DemoRun => {
+            allow_context = true
+            allow_model = true
+            allow_name = true
+            allow_case = true
+            allow_provider = true
+            allow_fixtures = true
+        },
+        .Decide => {
+            allow_record = true
+            allow_model = true
+            allow_provider = true
+            allow_fixtures = true
+        },
+        .Demo => {
+            allow_name = true
+            allow_case = true
+            allow_provider = true
+            allow_fixtures = true
+        },
+        _ => (),
+    }
+    if (action is .Ask | .Classify | .Score) && input_source_count(request) > 1 {
+        return false
+    }
+    if !allow_context && (request.context_text is .Some(_) || request.input_path is .Some(_)) {
+        return false
+    }
+    if !allow_choices && !request.choices.is_empty() {
+        return false
+    }
+    if !allow_image && request.image_path is .Some(_) {
+        return false
+    }
+    if !allow_name && request.item_name is .Some(_) {
+        return false
+    }
+    if !allow_dir && request.dir_path is .Some(_) {
+        return false
+    }
+    if !allow_stdin && request.use_stdin {
+        return false
+    }
+    if !allow_model && request.model is .Some(_) {
+        return false
+    }
+    if !allow_provider && request.provider is .Some(_) {
+        return false
+    }
+    if !allow_profile && request.profile_name is .Some(_) {
+        return false
+    }
+    if !allow_case && request.case_name is .Some(_) {
+        return false
+    }
+    if !allow_record && request.record_path is .Some(_) {
+        return false
+    }
+    if !allow_fixtures && request.fixtures is .Some(_) {
+        return false
+    }
+    if action != .Doctor && request.live {
+        return false
+    }
+    true
+}
+
+fn finish_parse(move request: CliRequest) -> Result<CliRequest, ()> {
+    if !flags_allowed(request.action, request) {
+        return .Err(())
+    }
+    .Ok(request)
+}
+
+fn parse_cli(args: [str]) -> Result<CliRequest, ()> {
+    if args.is_empty() {
+        return .Err(())
+    }
+    let command = args[0]
+    if command == "validate" || command == "compile" {
+        if args.len() != 2 {
+            return .Err(())
+        }
+        let action: CliAction = if command == "validate" { .Validate } else { .Compile }
+        let request = empty_request(action)
+        request.path = .Some(args[1].clone())
+        return .Ok(request)
+    }
+    if command == "provider-info" {
+        if args.len() != 1 {
+            return .Err(())
+        }
+        return .Ok(empty_request(.ProviderInfo))
+    }
+    if command == "decide" {
+        if args.len() < 4 {
+            return .Err(())
+        }
+        let parsed = parse_flags(args, 2, .Decide, .Some(args[1].clone()))?
+        if parsed.provider is .None {
+            return .Err(())
+        }
+        if parsed.decision_name is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "replay" {
+        if args.len() < 4 {
+            return .Err(())
+        }
+        let parsed = parse_flags(args, 2, .Replay, .Some(args[1].clone()))?
+        if parsed.contract_path is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "help" {
+        if args.len() != 1 {
+            return .Err(())
+        }
+        return .Ok(empty_request(.Help))
+    }
+    if command == "init" {
+        if args.len() > 2 {
+            return .Err(())
+        }
+        let positional: Option<str> = if args.len() == 2 && !args[1].starts_with("--") {
+            .Some(args[1].clone())
+        } else {
+            .None
+        }
+        let start = if positional is .Some(_) { 2 } else { 1 }
+        let parsed = parse_command_flags(args, start, .Init)?
+        if positional is .Some(_) {
+            if parsed.dir_path is .Some(_) {
+                return .Err(())
+            }
+            parsed.dir_path = positional
+        }
+        return finish_parse(parsed)
+    }
+    if command == "auth" {
+        if args.len() < 2 {
+            return .Err(())
+        }
+        let sub = args[1]
+        let action: CliAction = if sub == "login" {
+            .AuthLogin
+        } else if sub == "status" {
+            .AuthStatus
+        } else if sub == "test" {
+            .AuthTest
+        } else if sub == "logout" {
+            .AuthLogout
+        } else {
+            return .Err(())
+        }
+        let parsed = parse_command_flags(args, 2, action)?
+        if action is .AuthLogin {
+            // Keys are never accepted as arguments or positionals.
+            if parsed.item_name is .Some(_) {
+                return .Err(())
+            }
+        }
+        return finish_parse(parsed)
+    }
+    if command == "config" {
+        if args.len() != 2 {
+            return .Err(())
+        }
+        if args[1] == "show" {
+            return .Ok(empty_request(.ConfigShow))
+        }
+        if args[1] == "path" {
+            return .Ok(empty_request(.ConfigPath))
+        }
+        return .Err(())
+    }
+    if command == "profile" {
+        if args.len() < 2 {
+            return .Err(())
+        }
+        let sub = args[1]
+        if sub == "list" {
+            if args.len() != 2 {
+                return .Err(())
+            }
+            return .Ok(empty_request(.ProfileList))
+        }
+        let action: CliAction = if sub == "create" {
+            .ProfileCreate
+        } else if sub == "use" {
+            .ProfileUse
+        } else if sub == "remove" {
+            .ProfileRemove
+        } else {
+            return .Err(())
+        }
+        if args.len() < 3 {
+            return .Err(())
+        }
+        let parsed = parse_command_flags(args, 3, action)?
+        if parsed.item_name is .Some(_) {
+            return .Err(())
+        }
+        parsed.item_name = .Some(args[2].clone())
+        return finish_parse(parsed)
+    }
+    if command == "doctor" {
+        if args.len() > 3 {
+            return .Err(())
+        }
+        return finish_parse(parse_command_flags(args, 1, .Doctor)?)
+    }
+    if command == "models" {
+        if args.len() < 2 || args[1] != "list" {
+            return .Err(())
+        }
+        return finish_parse(parse_command_flags(args, 2, .ModelsList)?)
+    }
+    if command == "ask" {
+        let parsed = parse_command_flags(args, 1, .Ask)?
+        if parsed.question is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "classify" {
+        let parsed = parse_command_flags(args, 1, .Classify)?
+        if parsed.question is .None || parsed.choices.is_empty() {
+            return .Err(())
+        }
+        if parsed.choices.len() < 2 {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "score" {
+        let parsed = parse_command_flags(args, 1, .Score)?
+        if parsed.question is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "locate" {
+        let parsed = parse_command_flags(args, 1, .Locate)?
+        if parsed.question is .None || parsed.image_path is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    if command == "demo" {
+        if args.len() >= 2 && args[1] == "list" {
+            if args.len() != 2 {
+                return .Err(())
+            }
+            return .Ok(empty_request(.DemoList))
+        }
+        if args.len() >= 2 && args[1] == "run" {
+            if args.len() < 3 {
+                return .Err(())
+            }
+            let parsed = parse_command_flags(args, 3, .DemoRun)?
+            if parsed.item_name is .Some(_) {
+                return .Err(())
+            }
+            parsed.item_name = .Some(args[2].clone())
+            return finish_parse(parsed)
+        }
+        if args.len() < 4 {
+            return .Err(())
+        }
+        let parsed = parse_flags(args, 2, .Demo, .Some(args[1].clone()))?
+        if parsed.case_name is .None {
+            return .Err(())
+        }
+        if parsed.provider is .None {
+            return .Err(())
+        }
+        return finish_parse(parsed)
+    }
+    .Err(())
+}
+
+priv fn cli_input_path(args: [str]) -> Option<str> {
+    if args.len() == 2 && (args[0] == "validate" || args[0] == "compile") {
+        return .Some(args[1].clone())
+    }
+    if args.len() == 6 && args[0] == "decide" {
+        return .Some(args[1].clone())
+    }
+    .None
+}

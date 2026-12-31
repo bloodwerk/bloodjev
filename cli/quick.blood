@@ -1,0 +1,254 @@
+namespace bloodjev
+
+// BJ3-007 quick commands: ask, classify, score, locate and models list. Every
+// live-capable path requires explicit live selection (`--provider typesafe` or
+// `--profile NAME`); the default provider is the deterministic offline fake.
+// Judgments without a policy are rendered as `ungated`, never as accepted.
+
+fn quick_provider_label(request: CliRequest) -> Result<(str, bool), CliOutput> {
+    let provider = match request.provider {
+        .Some(value) => value.clone(),
+        .None => {
+            if request.profile_name is .Some(_) {
+                "typesafe"
+            } else {
+                "fake"
+            }
+        },
+    }
+    if !valid_provider_name(provider) {
+        return .Err(cli_error(2, "unknown provider '${provider}'"))
+    }
+    if provider == "fixture" {
+        return .Err(cli_error(2, "fixture provider is not valid for quick commands"))
+    }
+    if provider == "fake" && request.profile_name is .Some(_) {
+        return .Err(cli_error(2, "live selection conflict: --profile selects a live profile; drop --provider fake"))
+    }
+    let live = provider == "typesafe" || request.profile_name is .Some(_)
+    .Ok((provider, live))
+}
+
+fn quick_context(request: CliRequest, inputs: CliInputs) -> Result<str, CliOutput> {
+    match request.context_text {
+        .Some(text) => .Ok(text.clone()),
+        .None => {
+            if inputs.primary.is_empty() {
+                return .Err(cli_error(2, "missing context input: pass --context, --input or pipe stdin"))
+            }
+            if inputs.primary.len() > CLI_MAX_CONTEXT_BYTES {
+                return .Err(cli_error(2, "context exceeds the documented limit"))
+            }
+            .Ok(inputs.primary.clone())
+        },
+    }
+}
+
+// The gated live path: the facade is reached here and fails closed before any
+// network, credential or request work while BJ-017 is closed.
+fn quick_live_error(request: CliRequest) -> CliOutput {
+    match request.profile_name {
+        .Some(profile) => cli_error(2, "profile '${profile}' live transport is not activated in 0.3.0; see docs/transport-backend-adr.md"),
+        .None => cli_error(2, "provider typesafe is unavailable: live transport is security-gated; see docs/security-model.md"),
+    }
+}
+
+// API failures carry bounded sanitized details; the label keeps remote bodies out
+// of CLI messages while distinguishing the documented API classes.
+fn quick_live_failure(request: CliRequest, error: ClientError) -> CliOutput {
+    match error {
+        .Api { status, .. } => cli_error(1, "live inference failed (${api_status_label(status)})"),
+        _ => quick_live_error(request),
+    }
+}
+
+// A live selection is either an explicitly named profile (validated locally
+// through the facade) or the gated provider transport. Both fail closed before
+// any transport work while the BJ-017 gate is closed.
+fn quick_live_client(request: CliRequest) -> Result<JevClient, CliOutput> needs { std.sys.Env, std.sys.Fs } {
+    match request.profile_name {
+        .Some(profile) => {
+            match JevClient.from_profile(profile, request.model) {
+                .Ok(client) => .Ok(client),
+                .Err(_) => .Err(quick_live_error(request)),
+            }
+        },
+        .None => .Ok(JevClient.with_transport(.Typesafe(TypesafeTransport { security_gate_passed: false }))),
+    }
+}
+
+fn run_ask_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let (provider, live) = match quick_provider_label(request) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    let question = match request.question {
+        .Some(value) => value.clone(),
+        .None => return cli_error(2, "missing --question"),
+    }
+    let context = match quick_context(request, inputs) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    if live {
+        // The gated live path reaches the facade and fails closed before any
+        // network, credential or request work while BJ-017 is closed.
+        let client = match quick_live_client(request) {
+            .Ok(client) => client,
+            .Err(output) => return output,
+        }
+        match JevClient.noul(mut client, question, context, request.model, .None) {
+            .Err(error) => return quick_live_failure(request, error),
+            .Ok(_) => return cli_error(1, "live transport returned an unexpected judgment"),
+        }
+    }
+    let decision = match primitive_decision(.Noul, question, [], []) {
+        .Ok(value) => value,
+        .Err(_) => return cli_error(2, "invalid question"),
+    }
+    let judgment = match fake_judgment(decision) {
+        .Ok(value) => value,
+        .Err(error) => return execution_cli_error(error),
+    }
+    CliOutput { exit_code: 0, stdout: json_ungated("result", provider, "fake", judgment, 1), stderr: "" }
+}
+
+fn run_classify_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let (provider, live) = match quick_provider_label(request) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    let question = match request.question {
+        .Some(value) => value.clone(),
+        .None => return cli_error(2, "missing --question"),
+    }
+    if request.choices.len() > CLI_MAX_CHOICES {
+        return cli_error(2, "too many choices")
+    }
+    let context = match quick_context(request, inputs) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    if live {
+        let client = match quick_live_client(request) {
+            .Ok(client) => client,
+            .Err(output) => return output,
+        }
+        match JevClient.choice(mut client, question, request.choices.clone(), context, request.model, .None) {
+            .Err(error) => return quick_live_failure(request, error),
+            .Ok(_) => return cli_error(1, "live transport returned an unexpected judgment"),
+        }
+    }
+    let options: Vec<ChoiceOption> = []
+    for label in request.choices {
+        options.push(ChoiceOption { label: label.clone(), description: .String { value: label.clone() } })
+    }
+    let decision = match primitive_decision(.Choice, question, options, []) {
+        .Ok(value) => value,
+        .Err(_) => return cli_error(2, "invalid question"),
+    }
+    let judgment = match fake_judgment(decision) {
+        .Ok(value) => value,
+        .Err(error) => return execution_cli_error(error),
+    }
+    CliOutput { exit_code: 0, stdout: json_ungated("result", provider, "fake", judgment, 1), stderr: "" }
+}
+
+fn run_score_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let (provider, live) = match quick_provider_label(request) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    let question = match request.question {
+        .Some(value) => value.clone(),
+        .None => return cli_error(2, "missing --question"),
+    }
+    let context = match quick_context(request, inputs) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    if live {
+        let client = match quick_live_client(request) {
+            .Ok(client) => client,
+            .Err(output) => return output,
+        }
+        match JevClient.score(mut client, question, ["minor", "major"], context, request.model, .None) {
+            .Err(error) => return quick_live_failure(request, error),
+            .Ok(_) => return cli_error(1, "live transport returned an unexpected judgment"),
+        }
+    }
+    // Documented score bounds for quick use: the two-level minor/major legend.
+    let decision = match primitive_decision(.Score, question, [], [Content.String { value: "minor" }, Content.String { value: "major" }]) {
+        .Ok(value) => value,
+        .Err(_) => return cli_error(2, "invalid question"),
+    }
+    let judgment = match fake_judgment(decision) {
+        .Ok(value) => value,
+        .Err(error) => return execution_cli_error(error),
+    }
+    CliOutput { exit_code: 0, stdout: json_ungated("result", provider, "fake", judgment, 1), stderr: "" }
+}
+
+fn run_locate_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let (provider, live) = match quick_provider_label(request) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    let question = match request.question {
+        .Some(value) => value.clone(),
+        .None => return cli_error(2, "missing --question"),
+    }
+    let image_path = match request.image_path {
+        .Some(value) => value.clone(),
+        .None => return cli_error(2, "missing --image"),
+    }
+    let image_bytes = std.sys.Fs.read_regular_bounded(image_path, CLI_MAX_IMAGE_BYTES) catch {
+        error => {
+            let _ = error
+            return cli_error(1, "could not read image")
+        },
+    }
+    if live {
+        let client = match quick_live_client(request) {
+            .Ok(client) => client,
+            .Err(output) => return output,
+        }
+        match JevClient.box(mut client, question, "photo", "png", image_bytes.view_of(), "ctx", request.model, .None) {
+            .Err(error) => return quick_live_failure(request, error),
+            .Ok(_) => return cli_error(1, "live transport returned an unexpected judgment"),
+        }
+    }
+    let _ = inputs
+    // The pinned schema has no no-detection encoding; the offline fake reports
+    // the documented fixed box and never invents live coordinates.
+    let judgment = match BoxResult.new(0.25, 0.75, 0.25, 0.75, .None) {
+        .Ok(result) => Judgment.Box(result),
+        .Err(_) => return cli_error(1, "could not construct a valid fake result"),
+    }
+    CliOutput { exit_code: 0, stdout: json_ungated("result", provider, "fake", judgment, 1), stderr: "" }
+}
+
+fn run_models_command(request: CliRequest) -> CliOutput needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (provider, live) = match quick_provider_label(request) {
+        .Ok(value) => value,
+        .Err(output) => return output,
+    }
+    if live {
+        let client = match quick_live_client(request) {
+            .Ok(client) => client,
+            .Err(output) => return output,
+        }
+        match JevClient.models(mut client) {
+            .Err(error) => return quick_live_failure(request, error),
+            .Ok(_) => return cli_error(1, "live transport returned an unexpected catalog"),
+        }
+    }
+    // Offline fake catalog: deterministic and explicitly labeled, never a live
+    // discovery claim.
+    let body = "{\"models\":[{\"name\":\"fake-model\",\"description\":\"Deterministic offline fake model\",\"release_date\":\"2026-01-01\"}]}"
+    let cards = match decode_models_response(body) {
+        .Ok(cards) => cards,
+        .Err(_) => return cli_error(1, "could not construct the fake catalog"),
+    }
+    CliOutput { exit_code: 0, stdout: json_models(provider, "fake", cards), stderr: "" }
+}

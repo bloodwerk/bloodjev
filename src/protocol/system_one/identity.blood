@@ -1,0 +1,119 @@
+namespace bloodjev
+
+// ---------------------------------------------------------------------------
+// Canonical identity
+// ---------------------------------------------------------------------------
+
+fn canonical_number(field: str, number: std.json.Number) -> Result<str, WireError> {
+    let parsed = std.num.parse_f64(number.text) catch {
+        _ => return .Err(.InvalidField { field: field.clone() }),
+    }
+    if !std.f64.is_finite(parsed) {
+        return .Err(.NonFiniteNumber { field: field.clone() })
+    }
+    .Ok(std.json.Value.from_f64(parsed).encode())
+}
+
+fn write_canonical(mut writer: std.json.Writer, field: str, value: std.json.Value) -> Result<(), WireError> {
+    match value {
+        .Null => writer.null(),
+        .Bool { value: flag } => writer.bool(flag),
+        .Number { value: number } => {
+            writer.raw(canonical_number(field, number)?) catch {
+                _ => return .Err(.InvalidField { field: field.clone() }),
+            }
+        },
+        .Str { value: text } => writer.str(text),
+        .List { items } => {
+            writer.begin_array()
+            let index: u64 = 0
+            while index < items.len() {
+                write_canonical(mut writer, field, items[index])?
+                index += 1
+            }
+            writer.end_array()
+        },
+        .Object { keys, values } => {
+            require_keys_unique(field, keys)?
+            let order: Vec<u64> = []
+            let index: u64 = 0
+            while index < keys.len() {
+                order.push(index)
+                index += 1
+            }
+            std.sort.sort_by_key(mut order, |position| -> str { keys[position].clone() })
+            writer.begin_object()
+            for position in order {
+                writer.key(keys[position])
+                write_canonical(mut writer, field, values[position])?
+            }
+            writer.end_object()
+        },
+    }
+    .Ok(())
+}
+
+pub fn canonical_json(value: std.json.Value) -> Result<str, WireError> {
+    check_depth(value, 1)?
+    let writer = std.json.Writer.new()
+    write_canonical(mut writer, "value", value)?
+    .Ok(writer.finish())
+}
+
+fn asset_identity(asset: WireAsset) -> Result<str, WireError> {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(asset.data_base64), std.enc.Base64.Standard) catch {
+        _ => return .Err(.InvalidAsset { asset: asset.name.clone() }),
+    }
+    if decoded.is_empty() || decoded.len() > MAX_ASSET_DECODED_BYTES {
+        return .Err(.InvalidAsset { asset: asset.name.clone() })
+    }
+    .Ok(std.enc.hex_str(std.crypto.sha256(decoded.view_of())))
+}
+
+pub fn canonical_state_identity(state: std.json.Value) -> Result<str, WireError> {
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical_json(state)?))))
+}
+
+pub fn canonical_request_identity(request: SystemOneRequest) -> Result<str, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if !request.assets.is_empty() {
+        writer.key("assets")
+        writer.begin_array()
+        for asset in request.assets {
+            writer.begin_object()
+            writer.key("format")
+            writer.str(asset.format)
+            writer.key("name")
+            writer.str(asset.name)
+            writer.key("sha256")
+            writer.str(asset_identity(asset)?)
+            writer.end_object()
+        }
+        writer.end_array()
+    }
+    if request.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("questions")
+    write_canonical(mut writer, "questions", questions_value(request.questions)?)?
+    writer.key("state")
+    write_canonical(mut writer, "state", request.state)?
+    writer.end_object()
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(writer.finish()))))
+}
+
+fn questions_value(questions: Vec<WireQuestion>) -> Result<std.json.Value, WireError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    for question in questions {
+        writer.key(question.name)
+        write_question_body(mut writer, "questions.${question.name}", question)?
+    }
+    writer.end_object()
+    let value: std.json.Value = std.json.decode(writer.finish()) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    .Ok(value)
+}

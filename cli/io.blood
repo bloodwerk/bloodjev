@@ -1,0 +1,161 @@
+namespace bloodjev
+fn read_input(path: str) -> Result<str, CliInputError> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch {
+            _ => return .Err(.Io),
+        }
+        let text = bytes.to_str() catch {
+            _ => return .Err(.InvalidUtf8),
+        }
+        .Ok("${text}")
+    } else {
+        let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => return .Err(.Io),
+        }
+        let text = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => return .Err(.InvalidUtf8),
+        }
+        .Ok("${text}")
+    }
+}
+
+fn read_bounded_input(path: str, limit: u64) -> Result<str, CliInputError> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = if path == "-" {
+        std.sys.Stdio.read_all_bytes(limit) catch {
+            std.sys.IoError { kind: .Invalid, .. } => return .Err(.TooLarge),
+            std.sys.IoError { .. } => return .Err(.Io),
+        }
+    } else {
+        std.sys.Fs.read_regular_bounded(path, limit) catch {
+            std.sys.IoError { kind: .Invalid, .. } => return .Err(.TooLarge),
+            std.sys.IoError { .. } => return .Err(.Io),
+        }
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8),
+    }
+    .Ok(text)
+}
+
+fn emit(output: CliOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !output.stdout.is_empty() {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(output.stdout))?
+    }
+    if !output.stderr.is_empty() {
+        std.sys.Stdio.eprintln(output.stderr)
+    }
+    output.exit_code
+}
+
+fn emit_or_fail(output: CliOutput) -> u8 needs { std.sys.Stdio } {
+    emit(output) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodjev: failed to write output")
+            1
+        }
+    }
+}
+
+fn read_inputs(move request: CliRequest) -> Result<CliInputs, CliOutput> needs { std.sys.Fs, std.sys.Stdio } {
+    let action = request.action
+    let primary_path = request.path
+    let state_path = request.state_path
+    let contract_path = request.contract_path
+    match action {
+        .ProviderInfo => .Ok(CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None }),
+        .Demo => .Ok(CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None }),
+        .Replay => {
+            let record_path = match primary_path {
+                .Some(value) => value,
+                .None => return .Err(cli_error(2, "missing record path")),
+            }
+            let contract_file = match contract_path {
+                .Some(value) => value,
+                .None => return .Err(cli_error(2, "missing contract path")),
+            }
+            if record_path == "-" && contract_file == "-" {
+                return .Err(cli_error(2, "record and contract cannot both read stdin"))
+            }
+            let record_text = match read_input(record_path) {
+                .Ok(text) => text,
+                .Err(.Io) => return .Err(cli_error(1, "could not read input")),
+                .Err(.TooLarge) => return .Err(cli_error(2, "input exceeds the documented limit")),
+                .Err(.InvalidUtf8) => return .Err(cli_error(2, "input is not valid UTF-8")),
+            }
+            let contract_text = match read_input(contract_file) {
+                .Ok(text) => text,
+                .Err(.Io) => return .Err(cli_error(1, "could not read input")),
+                .Err(.TooLarge) => return .Err(cli_error(2, "input exceeds the documented limit")),
+                .Err(.InvalidUtf8) => return .Err(cli_error(2, "input is not valid UTF-8")),
+            }
+            .Ok(CliInputs { primary: "${record_text}", primary_path: .Some("${record_path}"), state_text: .None, contract_text: .Some("${contract_text}") })
+        },
+        .Ask | .Classify | .Score => {
+            // Context comes from exactly one source; the parser refused
+            // collisions already. Terminal input without a source is a usage
+            // error rather than a silent read.
+            let context_source = request.context_text
+            let input_source = request.input_path
+            let context = match move context_source {
+                .Some(text) => text.clone(),
+                .None => match move input_source {
+                    .Some(path) => {
+                        match read_bounded_input(path, CLI_MAX_CONTEXT_BYTES) {
+                            .Ok(text) => text.clone(),
+                            .Err(.TooLarge) => return .Err(cli_error(2, "context exceeds the documented limit")),
+                            .Err(.Io) => return .Err(cli_error(1, "could not read input")),
+                            .Err(.InvalidUtf8) => return .Err(cli_error(2, "input is not valid UTF-8")),
+                        }
+                    },
+                    .None => {
+                        if std.sys.Stdio.is_tty(0) {
+                            return .Err(cli_error(2, "missing context input: pass --context, --input or pipe stdin"))
+                        }
+                        match read_bounded_input("-", CLI_MAX_CONTEXT_BYTES) {
+                            .Ok(text) => text.clone(),
+                            .Err(.TooLarge) => return .Err(cli_error(2, "context exceeds the documented limit")),
+                            .Err(.Io) => return .Err(cli_error(1, "could not read input")),
+                            .Err(.InvalidUtf8) => return .Err(cli_error(2, "input is not valid UTF-8")),
+                        }
+                    },
+                },
+            }
+            .Ok(CliInputs { primary: context, primary_path: .None, state_text: .None, contract_text: .None })
+        },
+        .Locate | .ModelsList | .Init | .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout | .ConfigShow | .ConfigPath | .ProfileList | .ProfileCreate | .ProfileUse | .ProfileRemove | .Doctor | .DemoList | .DemoRun | .Help => {
+            .Ok(CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None })
+        },
+        _ => {
+            let path = match primary_path {
+                .Some(value) => value,
+                .None => return .Err(cli_error(2, "missing input path")),
+            }
+            if path == "-" {
+                if state_path is .Some(state_file) {
+                    if state_file == "-" {
+                        return .Err(cli_error(2, "contract and state cannot both read stdin"))
+                    }
+                }
+            }
+            let primary = match read_input(path) {
+                .Ok(text) => text,
+                .Err(.Io) => return .Err(cli_error(1, "could not read input")),
+                .Err(.TooLarge) => return .Err(cli_error(2, "input exceeds the documented limit")),
+                .Err(.InvalidUtf8) => return .Err(cli_error(2, "input is not valid UTF-8")),
+            }
+            let state_text: Option<str> = match state_path {
+                .Some(state_file) => {
+                    let text = match read_input(state_file) {
+                        .Ok(text) => text,
+                        .Err(.Io) => return .Err(cli_error(1, "could not read state")),
+                        .Err(.TooLarge) => return .Err(cli_error(2, "state exceeds the documented limit")),
+                        .Err(.InvalidUtf8) => return .Err(cli_error(2, "state is not valid UTF-8")),
+                    }
+                    .Some("${text}")
+                },
+                .None => .None,
+            }
+            .Ok(CliInputs { primary: "${primary}", primary_path: .Some("${path}"), state_text, contract_text: .None })
+        },
+    }
+}

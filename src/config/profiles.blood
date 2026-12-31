@@ -1,0 +1,327 @@
+namespace bloodjev
+
+const DEFAULT_PROVIDER: str = "typesafe"
+const DEFAULT_BASE_URL: str = "https://api.typesafe.ai"
+const DEFAULT_TIMEOUT_MS: u64 = 30000
+const MIN_TIMEOUT_MS: u64 = 1000
+const MAX_TIMEOUT_MS: u64 = 120000
+const MAX_PROFILE_NAME_BYTES: u64 = 63
+const MAX_MODEL_NAME_BYTES: u64 = 255
+
+priv fn profile_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_PROFILE_NAME_BYTES {
+        return false
+    }
+    let index: u64 = 0
+    while index < name.len() {
+        let byte = name.byte(index)
+        let alpha = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        let digit = byte >= 48 && byte <= 57
+        if index == 0 {
+            if !alpha && !digit {
+                return false
+            }
+        } else if !alpha && !digit && byte != 45 && byte != 95 {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn model_name_valid(model: str) -> bool {
+    if model.trim().is_empty() || model.len() > MAX_MODEL_NAME_BYTES {
+        return false
+    }
+    let index: u64 = 0
+    while index < model.len() {
+        let byte = model.byte(index)
+        if byte < 32 || byte == 127 {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn profile_fields_valid(profile: ProfileSettings) -> Result<(), ProfileError> {
+    if !profile_name_valid(profile.name) {
+        return .Err(.InvalidField { field: "profile.name" })
+    }
+    if profile.provider != DEFAULT_PROVIDER {
+        return .Err(.InvalidField { field: "profile.provider" })
+    }
+    if profile.base_url != DEFAULT_BASE_URL {
+        return .Err(.InvalidField { field: "profile.base_url" })
+    }
+    if profile.timeout_ms < MIN_TIMEOUT_MS || profile.timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidField { field: "profile.timeout_ms" })
+    }
+    if profile.model is .Some(model) && !model_name_valid(model) {
+        return .Err(.InvalidField { field: "profile.model" })
+    }
+    if profile.credential_ref is .Some(reference) && reference != "bloodjev/${profile.name}" {
+        return .Err(.InvalidField { field: "profile.credential_ref" })
+    }
+    .Ok(())
+}
+
+priv fn check_profile_fields(value: toml.Value, allowed: [str], field: str) -> Result<(), ProfileError> {
+    let .Table { entries } = value else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    for entry in entries {
+        let found = false
+        for allowed_field in allowed {
+            if allowed_field == entry.key {
+                found = true
+            }
+        }
+        if !found {
+            return .Err(.UnknownField { field: "${field}.${entry.key}" })
+        }
+    }
+    .Ok(())
+}
+
+priv fn required_profile_string(table: toml.Value, key: str, field: str) -> Result<str, ProfileError> {
+    let .Some(value) = table.get(key) else {
+        return .Err(.MissingField { field: field.clone() })
+    }
+    let .Str { v } = value else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    if v.trim().is_empty() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(v.clone())
+}
+
+priv fn optional_profile_string(table: toml.Value, key: str, field: str) -> Result<Option<str>, ProfileError> {
+    let .Some(value) = table.get(key) else {
+        return .Ok(.None)
+    }
+    let .Str { v } = value else {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    if v.trim().is_empty() {
+        return .Err(.InvalidField { field: field.clone() })
+    }
+    .Ok(.Some(v.clone()))
+}
+
+priv fn parse_profile(name: str, table: toml.Value) -> Result<ProfileSettings, ProfileError> {
+    if !profile_name_valid(name) {
+        return .Err(.InvalidField { field: "profiles.${name}" })
+    }
+    let field = "profiles.${name}"
+    check_profile_fields(table, ["provider", "base_url", "model", "timeout_ms", "credential_ref"], field)?
+    let provider = required_profile_string(table, "provider", "${field}.provider")?
+    let base_url = required_profile_string(table, "base_url", "${field}.base_url")?
+    let model = optional_profile_string(table, "model", "${field}.model")?
+    let timeout_ms = match table.get("timeout_ms") {
+        .Some(toml.Value.Int { v }) => {
+            if v < 0 {
+                return .Err(.InvalidField { field: "${field}.timeout_ms" })
+            }
+            v.to_u64()
+        },
+        .Some(_) => return .Err(.InvalidField { field: "${field}.timeout_ms" }),
+        .None => DEFAULT_TIMEOUT_MS,
+    }
+    let credential_ref = optional_profile_string(table, "credential_ref", "${field}.credential_ref")?
+    let profile = ProfileSettings { name: name.clone(), provider, base_url, model, timeout_ms, credential_ref }
+    profile_fields_valid(profile)?
+    .Ok(profile)
+}
+
+priv fn empty_profiles_config() -> ProfilesConfig {
+    ProfilesConfig { schema_version: 1, default_profile: .None, profiles: [] }
+}
+
+priv fn parse_profiles_config(text: str) -> Result<ProfilesConfig, ProfileError> {
+    let root = toml.parse(text) catch {
+        _ => return .Err(.MalformedConfig),
+    }
+    check_profile_fields(root, ["schema_version", "default", "profiles"], "config")?
+    let .Some(version_value) = root.get("schema_version") else {
+        return .Err(.MissingField { field: "schema_version" })
+    }
+    let version = match version_value {
+        .Int { v } => v,
+        _ => return .Err(.InvalidField { field: "schema_version" }),
+    }
+    if version < 0 {
+        return .Err(.InvalidField { field: "schema_version" })
+    }
+    if version != 1 {
+        return .Err(.UnsupportedSchema { version: version.to_u64() })
+    }
+    let default_profile: Option<str> = match root.get("default") {
+        .Some(default_table) => {
+            check_profile_fields(default_table, ["profile"], "default")?
+            .Some(required_profile_string(default_table, "profile", "default.profile")?)
+        },
+        .None => .None,
+    }
+    if default_profile is .Some(name) && !profile_name_valid(name) {
+        return .Err(.InvalidField { field: "default.profile" })
+    }
+    let profiles: Vec<ProfileSettings> = []
+    match root.get("profiles") {
+        .Some(profiles_table) => {
+            let .Table { entries } = profiles_table else {
+                return .Err(.InvalidField { field: "profiles" })
+            }
+            for entry in entries {
+                profiles.push(parse_profile(entry.key, entry.value)?)
+            }
+        },
+        .None => (),
+    }
+    if default_profile is .Some(name) {
+        let found = false
+        for profile in profiles {
+            if profile.name == name {
+                found = true
+            }
+        }
+        if !found {
+            return .Err(.UnknownProfile { name: name.clone() })
+        }
+    }
+    .Ok(ProfilesConfig { schema_version: 1, default_profile, profiles })
+}
+
+priv fn find_profile(config: ProfilesConfig, name: str) -> Option<ProfileSettings> {
+    for profile in config.profiles {
+        if profile.name == name {
+            return .Some(profile.clone())
+        }
+    }
+    .None
+}
+
+priv fn selected_profile(config: ProfilesConfig, explicit_name: Option<str>, environment_name: Option<str>) -> Result<ProfileSettings, ProfileError> {
+    let selected_name: str = match explicit_name {
+        .Some(name) => name.clone(),
+        .None => match environment_name {
+            .Some(name) => name.clone(),
+            .None => match config.default_profile {
+                .Some(name) => name.clone(),
+                .None => "default",
+            },
+        },
+    }
+    if !profile_name_valid(selected_name) {
+        return .Err(.InvalidField { field: "profile.name" })
+    }
+    match find_profile(config, selected_name) {
+        .Some(profile) => .Ok(profile),
+        .None => {
+            if selected_name == "default" && explicit_name.is_none() && environment_name.is_none() && config.default_profile.is_none() {
+                .Ok(ProfileSettings {
+                    name: "default",
+                    provider: DEFAULT_PROVIDER,
+                    base_url: DEFAULT_BASE_URL,
+                    model: .None,
+                    timeout_ms: DEFAULT_TIMEOUT_MS,
+                    credential_ref: .None,
+                })
+            } else {
+                .Err(.UnknownProfile { name: selected_name.clone() })
+            }
+        },
+    }
+}
+
+priv fn override_string(explicit: Option<str>, environment: Option<str>, configured: str) -> str {
+    match explicit {
+        .Some(value) => value.clone(),
+        .None => match environment {
+            .Some(value) => value.clone(),
+            .None => configured.clone(),
+        },
+    }
+}
+
+priv fn override_optional_string(explicit: Option<str>, environment: Option<str>, configured: Option<str>) -> Option<str> {
+    match explicit {
+        .Some(value) => .Some(value.clone()),
+        .None => match environment {
+            .Some(value) => .Some(value.clone()),
+            .None => match configured {
+                .Some(value) => .Some(value.clone()),
+                .None => .None,
+            },
+        },
+    }
+}
+
+priv fn override_timeout(explicit: Option<u64>, environment: Option<u64>, configured: u64) -> u64 {
+    match explicit {
+        .Some(value) => value,
+        .None => match environment {
+            .Some(value) => value,
+            .None => configured,
+        },
+    }
+}
+
+priv fn resolve_profile(
+    config: ProfilesConfig,
+    explicit_name: Option<str>,
+    environment_name: Option<str>,
+    explicit: ProfileOverrides,
+    environment: ProfileOverrides,
+) -> Result<ResolvedProfile, ProfileError> {
+    config_valid(config)?
+    let profile = selected_profile(config, explicit_name, environment_name)?
+    let provider = override_string(explicit.provider, environment.provider, profile.provider)
+    let base_url = override_string(explicit.base_url, environment.base_url, profile.base_url)
+    let model: Option<str> = override_optional_string(explicit.model, environment.model, profile.model)
+    let timeout_ms = override_timeout(explicit.timeout_ms, environment.timeout_ms, profile.timeout_ms)
+    let resolved = ResolvedProfile {
+        name: profile.name,
+        provider,
+        base_url,
+        model,
+        timeout_ms,
+        credential_ref: profile.credential_ref,
+    }
+    let validation_profile = ProfileSettings {
+        name: resolved.name.clone(),
+        provider: resolved.provider.clone(),
+        base_url: resolved.base_url.clone(),
+        model: resolved.model.clone(),
+        timeout_ms: resolved.timeout_ms,
+        credential_ref: resolved.credential_ref.clone(),
+    }
+    profile_fields_valid(validation_profile)?
+    .Ok(resolved)
+}
+
+priv fn profile_environment() -> Result<(Option<str>, ProfileOverrides), ProfileError> needs { std.sys.Env } {
+    let timeout_text = std.sys.Env.var("BLOODJEV_TIMEOUT_MS")
+    let timeout_ms: Option<u64> = match timeout_text {
+        .Some(text) => {
+            let value = std.num.parse_u64(text) catch {
+                _ => return .Err(.InvalidField { field: "BLOODJEV_TIMEOUT_MS" }),
+            }
+            if value < MIN_TIMEOUT_MS || value > MAX_TIMEOUT_MS {
+                return .Err(.InvalidField { field: "BLOODJEV_TIMEOUT_MS" })
+            }
+            .Some(value)
+        },
+        .None => .None,
+    }
+    .Ok((
+        std.sys.Env.var("BLOODJEV_PROFILE"),
+        ProfileOverrides {
+            provider: std.sys.Env.var("BLOODJEV_PROVIDER"),
+            base_url: std.sys.Env.var("BLOODJEV_BASE_URL"),
+            model: std.sys.Env.var("BLOODJEV_MODEL"),
+            timeout_ms,
+        },
+    ))
+}

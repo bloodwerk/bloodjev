@@ -1,0 +1,25 @@
+namespace bloodjev
+
+
+fn cli_error(exit_code: u8, message: str) -> CliOutput {
+    CliOutput { exit_code, stdout: "", stderr: "bloodjev: ${message}" }
+}
+
+
+
+
+
+
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let request = match parse_cli(args.view_of()) {
+        .Ok(request) => request,
+        .Err(()) => return emit_or_fail(cli_error(2, CLI_USAGE)),
+    }
+    let inputs = match read_inputs(request.clone()) {
+        .Ok(inputs) => inputs,
+        .Err(output) => return emit_or_fail(output),
+    }
+    emit_or_fail(run_cli_inputs(args.view_of(), inputs))
+}

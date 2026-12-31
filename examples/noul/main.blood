@@ -1,0 +1,60 @@
+namespace bloodjev
+
+// SDK example (BJ3-008): one typed noul judgment with an optional policy.
+// The client is injected (JevClient.with_transport), so the same code runs
+// offline against a scripted or fixture transport and live behind the
+// security gate. A policy turns the judgment into a deterministic
+// disposition; without one the judgment is informational (.Ungated) and the
+// application owns the decision.
+
+priv fn example_noul(mut client: JevClient, question: str, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> {
+    match JevClient.noul(mut client, question, context, .None, policy) {
+        .Ok(.Ungated(judgment)) => {
+            match judgment {
+                .Noul(result) => .Ok("judgment: noul probability=${std.text.show(result.value)} (informational; the application decides)"),
+                _ => .Ok("judgment: unexpected type"),
+            }
+        },
+        .Ok(.Accepted(judgment)) => {
+            match judgment {
+                .Noul(result) => .Ok("accepted: noul probability=${std.text.show(result.value)} (policy passed)"),
+                _ => .Ok("accepted: unexpected type"),
+            }
+        },
+        .Ok(.Rejected(reason)) => .Ok("rejected: ${policy_rejection_code(reason)} (policy failed closed)"),
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+test "example noul runs offline through the scripted transport" {
+    let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let policy = PolicyContract { name: "floor", kind: .ProbabilityAtLeast, threshold: 0.9 }
+    let .Ok(text) = example_noul(mut client, "Is this a billing issue?", "My invoice is wrong.", .Some(policy)) else {
+        assert false
+        return
+    }
+    assert text.contains("accepted: noul probability=0.95")
+    assert text.contains("policy passed")
+}
+
+test "example noul rejects below the policy floor and reports typed errors" {
+    let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.2}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let policy = PolicyContract { name: "floor", kind: .ProbabilityAtLeast, threshold: 0.9 }
+    let .Ok(text) = example_noul(mut client, "Is this a billing issue?", "My invoice is wrong.", .Some(policy)) else {
+        assert false
+        return
+    }
+    assert text.contains("rejected: probability_below_minimum")
+
+    let failing = JevClient.with_transport(.Scripted(ScriptedTransport.new([])))
+    match example_noul(mut failing, "Q", "C", .None) {
+        .Err(error) => assert error is .Transport(_),
+        .Ok(_) => assert false,
+    }
+}

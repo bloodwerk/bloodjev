@@ -1,0 +1,67 @@
+namespace bloodjev
+
+// SDK example (BJ3-008): typed score over a documented level legend with a
+// policy threshold. The score value is the distribution's expected level, so
+// the typed result and its probabilities always agree.
+
+priv fn example_score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> {
+    match JevClient.score(mut client, question, levels, context, .None, policy) {
+        .Ok(.Ungated(judgment)) => {
+            match judgment {
+                .Score(result) => .Ok("score: value=${std.text.show(result.value)} confidence=${std.text.show(result.confidence)} (informational)"),
+                _ => .Ok("score: unexpected type"),
+            }
+        },
+        .Ok(.Accepted(judgment)) => {
+            match judgment {
+                .Score(result) => .Ok("accepted: score value=${std.text.show(result.value)} (policy passed)"),
+                _ => .Ok("accepted: unexpected type"),
+            }
+        },
+        .Ok(.Rejected(reason)) => .Ok("rejected: ${policy_rejection_code(reason)} (policy failed closed)"),
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+test "example score returns the typed expected level" {
+    let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.3,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body: body.clone(), headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let levels: Vec<str> = []
+    levels.push("minor")
+    levels.push("major")
+    let .Ok(text) = example_score(mut client, "How severe is the incident?", levels.clone(), "Checkout is down.", .None) else {
+        assert false
+        return
+    }
+    assert text.contains("score: value=0.3")
+
+    // The same judgment under a confidence policy becomes a deterministic
+    // disposition: confidence 0.7 is below the 0.9 floor and is rejected.
+    let policy_steps: Vec<ScriptedStep> = []
+    policy_steps.push(.Respond { status: 200, body: body.clone(), headers: [] })
+    let policy_client = JevClient.with_transport(.Scripted(ScriptedTransport.new(policy_steps)))
+    let policy = PolicyContract { name: "severity", kind: .Confidence, threshold: 0.9 }
+    let .Ok(rejected) = example_score(mut policy_client, "How severe is the incident?", levels.clone(), "Checkout is down.", .Some(policy)) else {
+        assert false
+        return
+    }
+    assert rejected.contains("rejected: confidence_below_minimum")
+}
+
+test "example score rejects inconsistent model output" {
+    // A score value that contradicts its own distribution is malformed wire
+    // output and fails closed instead of being normalized away.
+    let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.9,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let levels: Vec<str> = []
+    levels.push("minor")
+    levels.push("major")
+    match example_score(mut client, "Q", levels, "C", .None) {
+        .Err(error) => assert error is .Wire(_),
+        .Ok(_) => assert false,
+    }
+}

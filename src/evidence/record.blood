@@ -1,0 +1,454 @@
+namespace bloodjev
+// Stable machine-readable reason codes; values never appear in these codes.
+pub fn policy_rejection_code(reason: PolicyRejection) -> str {
+    match reason {
+        .MissingConfidence => "missing_confidence",
+        .ConfidenceBelowMinimum => "confidence_below_minimum",
+        .ProbabilityBelowMinimum => "probability_below_minimum",
+        .ProbabilityAboveMaximum => "probability_above_maximum",
+    }
+}
+
+pub fn evaluation_error_code(error: EvaluationError) -> str {
+    match error {
+        .Transport(.Timeout { .. }) => "transport.timeout",
+        .Transport(.Io) => "transport.io",
+        .Transport(.TlsUnavailable { .. }) => "transport.tls_unavailable",
+        .Transport(.ResponseTooLarge { .. }) => "transport.response_too_large",
+        .Transport(.InvalidEndpoint { .. }) => "transport.invalid_endpoint",
+        .Transport(.BodyTooLarge { .. }) => "transport.body_too_large",
+        .Transport(.ScriptExhausted) => "transport.script_exhausted",
+        .Transport(.TlsRejected { .. }) => "transport.tls_rejected",
+        .Transport(.Cancelled) => "transport.cancelled",
+        .Transport(.MalformedResponse { .. }) => "transport.malformed_response",
+        .Transport(.RequestRejected { .. }) => "transport.request_rejected",
+        .Fixture(.UnknownIdentity) => "fixture.unknown_identity",
+        .Fixture(.AmbiguousIdentity { .. }) => "fixture.ambiguous_identity",
+        .Fixture(_) => "fixture.invalid",
+        .Api { status, .. } => "api.http_${status}",
+        .Wire(_) => "wire.invalid_response",
+        .Normalization(_) => "normalization.invalid_judgment",
+    }
+}
+
+// Judgment values are opt-in evidence. Metadata-only records store kinds only.
+pub fn judgment_kind_name(judgment: Judgment) -> str {
+    match judgment {
+        .Noul(_) => "noul",
+        .Choice(_) => "choice",
+        .Score(_) => "score",
+        .Box(_) => "box",
+    }
+}
+pub fn judgment_value(judgment: Judgment) -> Result<std.json.Value, WireError> {
+    let writer = std.json.Writer.new()
+    match judgment {
+        .Noul(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("noul")
+            writer.key("value")
+            writer.f64(result.value)
+            writer.end_object()
+        },
+        .Choice(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("choice")
+            writer.key("value")
+            writer.str(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.end_object()
+        },
+        .Score(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("score")
+            writer.key("value")
+            writer.f64(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.end_object()
+        },
+        .Box(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("box")
+            writer.key("value")
+            writer.begin_object()
+            writer.key("top")
+            writer.f64(result.top)
+            writer.key("bottom")
+            writer.f64(result.bottom)
+            writer.key("left")
+            writer.f64(result.left)
+            writer.key("right")
+            writer.f64(result.right)
+            writer.end_object()
+            writer.key("confidence")
+            match result.confidence {
+                .Some(value) => writer.f64(value),
+                .None => writer.null(),
+            }
+            writer.end_object()
+        },
+    }
+    let value: std.json.Value = std.json.decode(writer.finish()) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    .Ok(value)
+}
+
+fn write_semantic_body(mut writer: std.json.Writer, input: RecordInput, mode: RecordMode, kind: str) -> Result<(), WireError> {
+    writer.key("contract_fingerprint")
+    writer.str(input.contract_fingerprint)
+    if input.decision is .Some(name) {
+        writer.key("decision")
+        writer.str(name)
+    }
+    writer.key("judgment_kinds")
+    writer.begin_array()
+    for judgment_kind in input.judgment_kinds {
+        writer.str(judgment_kind)
+    }
+    writer.end_array()
+    if mode is .Values {
+        writer.key("judgment_values")
+        writer.begin_array()
+        for entry in input.judgment_values {
+            writer.begin_object()
+            writer.key("kind")
+            writer.str(entry.kind)
+            writer.key("name")
+            writer.str(entry.name)
+            writer.key("value")
+            write_json_value(mut writer, "judgment_values", entry.value)?
+            writer.end_object()
+        }
+        writer.end_array()
+    }
+    writer.key("kind")
+    writer.str(kind)
+    if input.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("outcome")
+    writer.begin_object()
+    if input.error_code is .Some(code) {
+        writer.key("error_code")
+        writer.str(code)
+    }
+    if input.reason is .Some(reason) {
+        writer.key("reason")
+        writer.str(reason)
+    }
+    writer.key("status")
+    writer.str(input.status)
+    writer.end_object()
+    if input.policy is .Some(policy) {
+        writer.key("policy")
+        writer.begin_object()
+        writer.key("kind")
+        writer.str(policy.kind)
+        writer.key("name")
+        writer.str(policy.name)
+        writer.key("threshold")
+        writer.f64(policy.threshold)
+        writer.end_object()
+    }
+    writer.key("provider")
+    writer.str(input.provider)
+    writer.key("provenance")
+    writer.str(input.provenance)
+    writer.key("request_identity")
+    writer.str(input.request_identity)
+    if input.state_identity is .Some(identity) {
+        writer.key("state_identity")
+        writer.str(identity)
+    }
+    if input.usage is .Some(usage) {
+        writer.key("usage")
+        writer.begin_object()
+        writer.key("input_tokens")
+        writer.u64(usage.input_tokens)
+        writer.key("output_tokens")
+        writer.u64(usage.output_tokens)
+        writer.end_object()
+    }
+    writer.key("version")
+    writer.u64(RECORD_VERSION)
+    .Ok(())
+}
+
+// Writes one JSONL line. State is recorded only with explicit opt-in; the
+// default line is metadata-only and contains no payload values beyond the
+// caller-provided redacted metadata.
+
+// Safe operational log line: operation, provider, result category, latency and
+// request count only. Remote bodies, headers, judgments and state are excluded
+// by construction and must never be added to this shape.
+pub fn safe_log_line(operation: str, provider: str, category: str, latency_ms: Option<u64>, call_count: u64) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("operation")
+    writer.str(operation)
+    writer.key("provider")
+    writer.str(provider)
+    writer.key("result")
+    writer.str(category)
+    writer.key("latency_ms")
+    match latency_ms {
+        .Some(value) => writer.u64(value),
+        .None => writer.null(),
+    }
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+pub fn write_record(
+    input: RecordInput,
+    mode: RecordMode,
+    record_state: bool,
+    state: Option<std.json.Value>,
+    reevaluation_of: Option<str>,
+    recorded_at: Option<str>,
+) -> Result<str, WireError> {
+    let record_kind = if reevaluation_of is .Some(_) { "reevaluation" } else { "record" }
+    let semantic = std.json.Writer.new()
+    semantic.begin_object()
+    write_semantic_body(mut semantic, input, mode, record_kind)?
+    semantic.end_object()
+    let semantic_value: std.json.Value = std.json.decode(semantic.finish()) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    let canonical = match canonical_json(semantic_value) {
+        .Ok(text) => text,
+        .Err(_) => return .Err(.MalformedLine),
+    }
+    let record_id = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if record_state {
+        writer.key("state")
+        match state {
+            .Some(value) => write_json_value(mut writer, "state", value)?,
+            .None => writer.null(),
+        }
+    }
+    if reevaluation_of is .Some(source_id) {
+        writer.key("reevaluation_of")
+        writer.str(source_id)
+    }
+    if recorded_at is .Some(timestamp) {
+        writer.key("recorded_at")
+        writer.str(timestamp)
+    }
+    writer.key("record_id")
+    writer.str(record_id)
+    write_semantic_body(mut writer, input, mode, record_kind)?
+    writer.end_object()
+    let line = "${writer.finish()}\n"
+    if line.len() > MAX_RECORD_LINE_BYTES {
+        return .Err(.TooLarge { limit: MAX_RECORD_LINE_BYTES })
+    }
+    .Ok(line)
+}
+
+fn parse_judgment_values(value: std.json.Value) -> Result<Vec<JudgmentValue>, WireError> {
+    let items = match value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "judgment_values" }),
+    }
+    let values: Vec<JudgmentValue> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let (keys, members) = as_object("judgment_values[${index}]", items[index].clone())?
+        object_reject_unknown("judgment_values[${index}]", keys, ["name", "kind", "value"])?
+        let .Some(name_value) = object_get("judgment_values[${index}]", keys, members, "name")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].name" })
+        }
+        let .Some(kind_value) = object_get("judgment_values[${index}]", keys, members, "kind")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].kind" })
+        }
+        let .Some(entry_value) = object_get("judgment_values[${index}]", keys, members, "value")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].value" })
+        }
+        let name = bounded_text("judgment_values[${index}].name", name_value)?
+        let kind = bounded_text("judgment_values[${index}].kind", kind_value)?
+        values.push(JudgmentValue { name, kind, value: entry_value })
+        index += 1
+    }
+    .Ok(values)
+}
+
+fn parse_kinds(value: std.json.Value) -> Result<Vec<str>, WireError> {
+    let items = match value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "judgment_kinds" }),
+    }
+    let kinds: Vec<str> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let kind = bounded_text("judgment_kinds[${index}]", items[index])?
+        kinds.push(kind)
+        index += 1
+    }
+    .Ok(kinds)
+}
+
+fn parse_optional_usage(keys: buf<str>, values: buf<std.json.Value>) -> Result<Option<WireUsage>, WireError> {
+    let usage_value = object_get("usage", keys, values, "usage")?
+    let .Some(value) = usage_value else {
+        // Absent usage is unknown, never zero.
+        return .Ok(.None)
+    }
+    let (usage_keys, usage_values) = as_object("usage", value)?
+    object_reject_unknown("usage", usage_keys, ["input_tokens", "output_tokens"])?
+    let .Some(input_value) = object_get("usage", usage_keys, usage_values, "input_tokens")? else {
+        return .Err(.MissingField { field: "usage.input_tokens" })
+    }
+    let .Some(output_value) = object_get("usage", usage_keys, usage_values, "output_tokens")? else {
+        return .Err(.MissingField { field: "usage.output_tokens" })
+    }
+    .Ok(.Some(WireUsage {
+        input_tokens: number_u64("usage.input_tokens", input_value)?,
+        output_tokens: number_u64("usage.output_tokens", output_value)?,
+    }))
+}
+
+pub fn parse_record(line: str) -> Result<StoredRecord, WireError> {
+    if line.trim().is_empty() {
+        return .Err(.MalformedLine)
+    }
+    if line.len() > MAX_RECORD_LINE_BYTES {
+        return .Err(.TooLarge { limit: MAX_RECORD_LINE_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(line) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    let (keys, values) = as_object("record", value)?
+    // Unknown fields are tolerated for forward-compatible volatile metadata;
+    // required semantics are validated strictly below.
+    let .Some(version_value) = object_get("record", keys, values, "version")? else {
+        return .Err(.MissingField { field: "version" })
+    }
+    let version = number_u64("version", version_value)?
+    if version != RECORD_VERSION {
+        return .Err(.UnsupportedVersion { version })
+    }
+    let .Some(kind_value) = object_get("record", keys, values, "kind")? else {
+        return .Err(.MissingField { field: "kind" })
+    }
+    let kind = bounded_text("kind", kind_value)?
+    if kind != "record" && kind != "reevaluation" {
+        return .Err(.InvalidField { field: "kind" })
+    }
+    let .Some(record_id) = object_get("record", keys, values, "record_id")? else {
+        return .Err(.MissingField { field: "record_id" })
+    }
+    let .Some(fingerprint_value) = object_get("record", keys, values, "contract_fingerprint")? else {
+        return .Err(.MissingField { field: "contract_fingerprint" })
+    }
+    let .Some(request_value) = object_get("record", keys, values, "request_identity")? else {
+        return .Err(.MissingField { field: "request_identity" })
+    }
+    let .Some(provider_value) = object_get("record", keys, values, "provider")? else {
+        return .Err(.MissingField { field: "provider" })
+    }
+    let .Some(provenance_value) = object_get("record", keys, values, "provenance")? else {
+        return .Err(.MissingField { field: "provenance" })
+    }
+    let .Some(outcome_value) = object_get("record", keys, values, "outcome")? else {
+        return .Err(.MissingField { field: "outcome" })
+    }
+    let (outcome_keys, outcome_values) = as_object("outcome", outcome_value)?
+    object_reject_unknown("outcome", outcome_keys, ["status", "reason", "error_code"])?
+    let .Some(status_value) = object_get("outcome", outcome_keys, outcome_values, "status")? else {
+        return .Err(.MissingField { field: "outcome.status" })
+    }
+    let status = bounded_text("outcome.status", status_value)?
+    if status != "accepted" && status != "rejected" && status != "error" {
+        return .Err(.InvalidField { field: "outcome.status" })
+    }
+    let reason: Option<str> = match object_get("outcome", outcome_keys, outcome_values, "reason")? {
+        .Some(value) => .Some(bounded_text("outcome.reason", value)?),
+        .None => .None,
+    }
+    let error_code: Option<str> = match object_get("outcome", outcome_keys, outcome_values, "error_code")? {
+        .Some(value) => .Some(bounded_text("outcome.error_code", value)?),
+        .None => .None,
+    }
+    let .Some(kinds_value) = object_get("record", keys, values, "judgment_kinds")? else {
+        return .Err(.MissingField { field: "judgment_kinds" })
+    }
+    let judgment_kinds = parse_kinds(kinds_value)?
+    let judgment_values = match object_get("record", keys, values, "judgment_values")? {
+        .Some(value) => parse_judgment_values(value)?,
+        .None => [],
+    }
+    let policy: Option<PolicyRecord> = match object_get("record", keys, values, "policy")? {
+        .Some(value) => {
+            let (policy_keys, policy_values) = as_object("policy", value)?
+            object_reject_unknown("policy", policy_keys, ["name", "kind", "threshold"])?
+            let .Some(name_value) = object_get("policy", policy_keys, policy_values, "name")? else {
+                return .Err(.MissingField { field: "policy.name" })
+            }
+            let .Some(kind_value) = object_get("policy", policy_keys, policy_values, "kind")? else {
+                return .Err(.MissingField { field: "policy.kind" })
+            }
+            let .Some(threshold_value) = object_get("policy", policy_keys, policy_values, "threshold")? else {
+                return .Err(.MissingField { field: "policy.threshold" })
+            }
+            .Some(PolicyRecord {
+                name: bounded_text("policy.name", name_value)?,
+                kind: bounded_text("policy.kind", kind_value)?,
+                threshold: number_f64("policy.threshold", threshold_value)?,
+            })
+        },
+        .None => .None,
+    }
+    let usage = parse_optional_usage(keys, values)?
+    let state = object_get("record", keys, values, "state")?
+    let state_identity: Option<str> = match object_get("record", keys, values, "state_identity")? {
+        .Some(value) => .Some(bounded_text("state_identity", value)?),
+        .None => .None,
+    }
+    let model: Option<str> = match object_get("record", keys, values, "model")? {
+        .Some(value) => .Some(bounded_text("model", value)?),
+        .None => .None,
+    }
+    let decision: Option<str> = match object_get("record", keys, values, "decision")? {
+        .Some(value) => .Some(bounded_text("decision", value)?),
+        .None => .None,
+    }
+    let reevaluation_of: Option<str> = match object_get("record", keys, values, "reevaluation_of")? {
+        .Some(value) => .Some(bounded_text("reevaluation_of", value)?),
+        .None => .None,
+    }
+    .Ok(StoredRecord {
+        version,
+        kind,
+        record_id: bounded_text("record_id", record_id)?,
+        contract_fingerprint: bounded_text("contract_fingerprint", fingerprint_value)?,
+        request_identity: bounded_text("request_identity", request_value)?,
+        state_identity,
+        provider: bounded_text("provider", provider_value)?,
+        model,
+        provenance: bounded_text("provenance", provenance_value)?,
+        decision,
+        status,
+        reason,
+        error_code,
+        judgment_kinds,
+        judgment_values,
+        policy,
+        usage,
+        state,
+        reevaluation_of,
+    })
+}
+

@@ -1,0 +1,55 @@
+namespace bloodjev
+
+// SDK example (BJ3-008): contract-driven evaluation with explicit model
+// selection and deterministic policy. Model precedence is documented and
+// conflict-safe: an explicit model may never silently substitute a different
+// contract model.
+
+const EXAMPLE_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\nmodel = 'contract-model'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.6\n"
+
+priv fn example_evaluate(mut client: JevClient, explicit_model: Option<str>, state: std.json.Value) -> Result<str, ClientError> {
+    let .Ok(compiled) = compile_contract(EXAMPLE_CONTRACT) else {
+        return .Err(.InvalidInput { reason: "example-contract" })
+    }
+    match JevClient.evaluate(mut client, compiled.contract, "answer", state.clone(), EvalOptions { model: explicit_model.clone(), policy: .None }) {
+        .Ok(.Ungated(judgment)) => {
+            match judgment {
+                .Noul(result) => .Ok("evaluated: noul ${std.text.show(result.value)} (policy applied by the caller)"),
+                _ => .Ok("evaluated: unexpected type"),
+            }
+        },
+        .Ok(.Accepted(judgment)) => {
+            match judgment {
+                .Noul(result) => .Ok("accepted: noul ${std.text.show(result.value)}"),
+                _ => .Ok("accepted: unexpected type"),
+            }
+        },
+        .Ok(.Rejected(reason)) => .Ok("rejected: ${policy_rejection_code(reason)}"),
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+test "example evaluate honors documented model selection" {
+    // The contract model is used when no explicit model is given.
+    let body = "{\"model\":\"contract-model\",\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let state: std.json.Value = .Str { value: "ctx" }
+    let .Ok(text) = example_evaluate(mut client, .None, state) else {
+        assert false
+        return
+    }
+    assert text.contains("accepted: noul 0.9")
+}
+
+test "example evaluate rejects conflicting explicit models" {
+    // BloodJev never falls back or substitutes a different model: an explicit
+    // model that disagrees with the contract model is a typed conflict.
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new([])))
+    let state: std.json.Value = .Str { value: "ctx" }
+    match example_evaluate(mut client, .Some("other-model"), state) {
+        .Err(error) => assert error is .InvalidInput { reason: "model-conflict" },
+        .Ok(_) => assert false,
+    }
+}

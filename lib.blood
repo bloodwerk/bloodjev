@@ -16,5 +16,5 @@ namespace bloodjev
 //
 // A separate example package cannot consume this package yet: Blood package
 // tooling installs published `source: .Blood` dependencies, and BloodJev 0.2.0
-// is not published. The eight showcase demos in `demo.blood` are the verified
+// is not published. The eight showcase demos in `src/demo.blood` are the verified
 // in-repo consumers of this API.

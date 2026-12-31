@@ -1,0 +1,135 @@
+namespace bloodjev
+// Bounds recorded in docs/system-one-conformance.md. Upstream documents no exact
+// byte limits, so these local bounds are conservative and enforced before work.
+const MAX_REQUEST_BYTES: u64 = 1048576
+const MAX_RESPONSE_BYTES: u64 = 1048576
+const MAX_JSON_DEPTH: u64 = 32
+const MAX_QUESTIONS: u64 = 255
+const MAX_NAME_BYTES: u64 = 255
+const MAX_CHOICE_CRITERIA: u64 = 255
+const MAX_SCORE_LEVELS: u64 = 10
+const MAX_ASSET_DECODED_BYTES: u64 = 4194304
+const MAX_ERROR_TEXT_BYTES: u64 = 256
+
+pub enum WireError {
+    BodyTooLarge { limit: u64 },
+    MalformedJson,
+    JsonTooDeep { limit: u64 },
+    NotAnObject { field: str },
+    MissingField { field: str },
+    InvalidField { field: str },
+    DuplicateField { field: str },
+    EmptyField { field: str },
+    NonFiniteNumber { field: str },
+    TooManyQuestions { limit: u64 },
+    TooManyAssets { limit: u64 },
+    UnknownPrimitive { question: str },
+    KindMismatch { question: str },
+    MissingResult { question: str },
+    ExtraResult { question: str },
+    UnsupportedAssetPart { asset: str },
+    InvalidAsset { asset: str },
+    AssetTooLarge { asset: str, limit: u64 },
+    UnsupportedState,
+    MalformedLine,
+    UnsupportedVersion { version: u64 },
+    IdentityMismatch { field: str },
+    EvidenceRequired,
+    UnsupportedJudgment,
+    TooLarge { limit: u64 },
+    IoFailed,
+    PathNotAllowed { path: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireKind {
+    Noul,
+    Choice,
+    Score,
+    Box,
+}
+
+pub struct WireChoiceEntry {
+    pub label: str
+    pub description: std.json.Value
+}
+
+pub enum WireCriteria {
+    None,
+    Noul { true_value: Option<std.json.Value>, false_value: Option<std.json.Value> },
+    Choice { entries: Vec<WireChoiceEntry> },
+    Score { levels: Vec<std.json.Value> },
+}
+
+pub struct WireQuestion {
+    pub name: str
+    pub kind: WireKind
+    pub instructions: Option<std.json.Value>
+    pub criteria: WireCriteria
+}
+
+pub struct WireAsset {
+    pub name: str
+    pub format: str
+    pub data_base64: str
+}
+
+pub struct SystemOneRequest {
+    pub model: Option<str>
+    pub state: std.json.Value
+    pub questions: Vec<WireQuestion>
+    pub assets: Vec<WireAsset>
+    pub long_context: bool
+}
+
+@derive(Copy)
+pub struct WireUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(Copy)
+pub struct WireBoxCoords {
+    pub top: f64
+    pub bottom: f64
+    pub left: f64
+    pub right: f64
+}
+
+pub enum WireAnswerValue {
+    Noul { value: f64 },
+    Choice { value: str, confidence: f64, probabilities: Vec<ChoiceProbability> },
+    Score { value: f64, confidence: f64, legend: Vec<ScoreLevel>, probabilities: Vec<ScoreProbability> },
+    Box { coords: WireBoxCoords, confidence: Option<f64> },
+}
+
+pub struct WireAnswer {
+    pub name: str
+    pub value: WireAnswerValue
+}
+
+pub struct WireResponse {
+    pub model: str
+    pub answers: Vec<WireAnswer>
+    pub usage: WireUsage
+}
+
+pub struct ApiValidationError {
+    pub location: str
+    pub message: str
+    pub kind: str
+}
+
+pub struct ApiError {
+    pub status: u64
+    pub detail_text: str
+    pub validation: Vec<ApiValidationError>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiFailureKind {
+    Authentication,
+    RateLimit,
+    ClientRequest,
+    Server,
+}

@@ -1,0 +1,82 @@
+namespace bloodjev
+fn run_replay_command(inputs: CliInputs) -> CliOutput needs { std.sys.Fs } {
+    let contract_text = match inputs.contract_text {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing contract text"),
+    }
+    match compile_contract(contract_text) {
+        .Err(error) => contract_cli_error(error),
+        .Ok(compiled) => {
+            // Store-conformant record files go through the hardened reader
+            // (bounds, locking policy, strict typed corruption handling);
+            // operator paths outside the store policy and stdin keep the
+            // legacy strict parsing with the same semantics.
+            let loaded = if inputs.primary_path is .Some(path) {
+                if path != "-" {
+                    match read_records(path) {
+                        .Err(.PathNotAllowed { .. }) => parse_records_text(inputs.primary),
+                        other => other,
+                    }
+                } else {
+                    parse_records_text(inputs.primary)
+                }
+            } else {
+                parse_records_text(inputs.primary)
+            }
+            let records = match loaded {
+                .Ok(records) => records,
+                .Err(_) => return cli_error(2, "corrupt evidence record"),
+            }
+            for record in records {
+                let decision_name = match record.decision {
+                    .Some(value) => value,
+                    .None => return cli_error(2, "record is missing a decision name"),
+                }
+                let .Some(decision) = find_decision(compiled.contract, decision_name) else {
+                    return cli_error(2, "contract has no decision ${decision_name}")
+                }
+                match decision_fingerprint(decision, compiled.contract.schema) {
+                    .Err(_) => return cli_error(2, "cannot fingerprint decision ${decision_name}"),
+                    .Ok(fingerprint) => {
+                        if fingerprint != record.contract_fingerprint {
+                            return cli_error(2, "contract fingerprint mismatch for ${decision_name}")
+                        }
+                    },
+                }
+            }
+            match replay_exact(records, .None, .None) {
+                .Err(_) => cli_error(2, "replay failed"),
+                .Ok(outcomes) => {
+                    let writer = std.json.Writer.new()
+                    writer.begin_object()
+                    writer.key("count")
+                    writer.u64(outcomes.len())
+                    writer.key("outcomes")
+                    writer.begin_array()
+                    for outcome in outcomes {
+                        writer.begin_object()
+                        writer.key("record_id")
+                        writer.str(outcome.record_id)
+                        writer.key("status")
+                        writer.str(outcome.status)
+                        if outcome.reason is .Some(reason) {
+                            writer.key("reason")
+                            writer.str(reason)
+                        }
+                        if outcome.error_code is .Some(code) {
+                            writer.key("error_code")
+                            writer.str(code)
+                        }
+                        writer.end_object()
+                    }
+                    writer.end_array()
+                    writer.key("status")
+                    writer.str("replayed")
+                    writer.end_object()
+                    CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+                },
+            }
+        },
+    }
+}
+

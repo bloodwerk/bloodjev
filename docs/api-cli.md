@@ -37,7 +37,7 @@ bloodjev demo NAME --case CASE --provider fixture [--fixtures DIR]
   unchanged from 0.1.0.
 - `decide --provider fixture`: full pipeline (state validation, projection, one
   fixture request, normalization, policy) with provenance in the JSON output.
-  `--fixtures DIR` selects the fixture root (default `fixtures/system_one`).
+  `--fixtures DIR` selects the fixture root (default `tests/fixtures/system_one`).
 - `decide --provider typesafe`: the complete live path; blocked by the security
   gate with exit 2 and a precise reason, zero network calls.
 - `replay`: verifies each record's contract fingerprint against the compiled

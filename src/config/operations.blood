@@ -1,0 +1,113 @@
+namespace bloodjev
+
+priv fn config_valid(config: ProfilesConfig) -> Result<(), ProfileError> {
+    if config.schema_version != 1 {
+        return .Err(.UnsupportedSchema { version: config.schema_version })
+    }
+    let names: Vec<str> = []
+    for profile in config.profiles {
+        profile_fields_valid(profile)?
+        if names.contains(profile.name) {
+            return .Err(.DuplicateProfile { name: profile.name.clone() })
+        }
+        names.push(profile.name.clone())
+    }
+    if config.default_profile is .Some(name) {
+        if !names.contains(name) {
+            return .Err(.UnknownProfile { name: name.clone() })
+        }
+    }
+    .Ok(())
+}
+
+priv fn quoted_toml_string(value: str) -> str {
+    std.json.Value.Str { value: value.clone() }.encode()
+}
+
+priv fn profile_create(config: ProfilesConfig, profile: ProfileSettings, make_default: bool) -> Result<ProfilesConfig, ProfileError> {
+    config_valid(config)?
+    profile_fields_valid(profile)?
+    for existing in config.profiles {
+        if existing.name == profile.name {
+            return .Err(.DuplicateProfile { name: profile.name.clone() })
+        }
+    }
+    let profiles = config.profiles.clone()
+    profiles.push(profile.clone())
+    std.sort.sort_by_key(mut profiles, |entry| -> str { entry.name.clone() })
+    let default_profile: Option<str> = if make_default {
+        .Some(profile.name.clone())
+    } else {
+        match config.default_profile {
+            .Some(name) => .Some(name.clone()),
+            .None => .None,
+        }
+    }
+    .Ok(ProfilesConfig { schema_version: 1, default_profile, profiles })
+}
+
+priv fn profile_use(config: ProfilesConfig, name: str) -> Result<ProfilesConfig, ProfileError> {
+    config_valid(config)?
+    if !profile_name_valid(name) {
+        return .Err(.InvalidField { field: "profile.name" })
+    }
+    if find_profile(config, name).is_none() {
+        return .Err(.UnknownProfile { name: name.clone() })
+    }
+    .Ok(ProfilesConfig {
+        schema_version: 1,
+        default_profile: .Some(name.clone()),
+        profiles: config.profiles.clone(),
+    })
+}
+
+priv fn profile_remove(config: ProfilesConfig, name: str, confirmed: bool) -> Result<ProfilesConfig, ProfileError> {
+    if !confirmed {
+        return .Err(.ConfirmationRequired)
+    }
+    config_valid(config)?
+    if !profile_name_valid(name) {
+        return .Err(.InvalidField { field: "profile.name" })
+    }
+    let found = false
+    let profiles: Vec<ProfileSettings> = []
+    for profile in config.profiles {
+        if profile.name == name {
+            found = true
+        } else {
+            profiles.push(profile.clone())
+        }
+    }
+    if !found {
+        return .Err(.UnknownProfile { name: name.clone() })
+    }
+    let default_profile: Option<str> = match config.default_profile {
+        .Some(default_name) => {
+            if default_name == name { .None } else { .Some(default_name.clone()) }
+        },
+        .None => .None,
+    }
+    .Ok(ProfilesConfig { schema_version: 1, default_profile, profiles })
+}
+
+priv fn serialize_profiles_config(config: ProfilesConfig) -> Result<str, ProfileError> {
+    config_valid(config)?
+    let text = "schema_version = 1\n"
+    if config.default_profile is .Some(name) {
+        text = "${text}\n[default]\nprofile = ${quoted_toml_string(name)}\n"
+    }
+    text = "${text}\n[profiles]\n"
+    let profiles = config.profiles.clone()
+    std.sort.sort_by_key(mut profiles, |profile| -> str { profile.name.clone() })
+    for profile in profiles {
+        text = "${text}\n[profiles.${profile.name}]\nprovider = ${quoted_toml_string(profile.provider)}\nbase_url = ${quoted_toml_string(profile.base_url)}\n"
+        if profile.model is .Some(model) {
+            text = "${text}model = ${quoted_toml_string(model)}\n"
+        }
+        text = "${text}timeout_ms = ${profile.timeout_ms}\n"
+        if profile.credential_ref is .Some(reference) {
+            text = "${text}credential_ref = ${quoted_toml_string(reference)}\n"
+        }
+    }
+    .Ok(text)
+}

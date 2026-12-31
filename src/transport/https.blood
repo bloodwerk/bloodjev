@@ -1,0 +1,893 @@
+namespace bloodjev
+
+// Bounded HTTPS/1.1 client over `std.sys.Net` sockets and the sans-I/O `tls.Tls` engine (BJ3-005).
+// Pure request construction never holds credentials: the `Authorization` header is created and
+// injected only inside `https_exchange`, and never enters request structs or diagnostics.
+// No redirects (including same-origin), no retries, no proxy handling, no compression: one call
+// performs at most one request over one connection. The live provider adapter stays gated; this
+// engine is the bounded transport the gate will authorize, exercised by the section 7 matrix.
+
+const HTTPS_MAX_HEADER_BYTES: u64 = 32768
+const HTTPS_MAX_HEADER_COUNT: u64 = 64
+const HTTPS_MAX_LINE_BYTES: u64 = 8192
+const HTTPS_MAX_CHUNK_LINE_BYTES: u64 = 64
+const HTTPS_RECV_CHUNK_BYTES: u64 = 16384
+const HTTPS_POLL_SLICE_NS: u64 = 100000000
+const HTTPS_CONNECT_TIMEOUT_MS: u64 = 10000
+const HTTPS_MAX_INTERIM_HEADS: u64 = 8
+
+// Stable, sanitized reason codes. Diagnostics never carry remote bodies, host-derived
+// detail beyond these codes, or credential material.
+const TLS_REASON_HOST_MISMATCH: str = "certificate-host-mismatch"
+const TLS_REASON_EXPIRED: str = "certificate-expired"
+const TLS_REASON_NOT_YET_VALID: str = "certificate-not-yet-valid"
+const TLS_REASON_UNKNOWN_ISSUER: str = "certificate-unknown-issuer"
+const TLS_REASON_CERT: str = "certificate-rejected"
+const TLS_REASON_ALERT: str = "tls-alert"
+const TLS_REASON_PROTOCOL: str = "tls-protocol"
+
+@derive(Copy)
+priv enum SockStep {
+    Moved(u64),
+    Blocked,
+    Closed,
+}
+
+priv struct HttpTarget {
+    host: str
+    port: u16
+    show_port: bool
+}
+
+priv struct ResponseHead {
+    status: u64
+    headers: Vec<TransportHeader>
+    body_at: u64
+    content_length: Option<u64>
+    chunked: bool
+    no_body: bool
+}
+
+@derive(Copy)
+priv enum ChunkDecode {
+    Incomplete,
+    Done { body_at_end: u64 },
+    TooLarge,
+    Bad,
+}
+
+priv fn https_target(origin: str) -> Result<HttpTarget, TransportFailure> {
+    if !origin.starts_with("https://") {
+        return .Err(.InvalidEndpoint { reason: "origin must use https" })
+    }
+    let rest = origin["https://".len()..]
+    let (host, port_text): (str, Option<str>) = if rest.starts_with("[") {
+        let close = std.bytes.find_byte(rest, 0, rest.len(), 93)
+        if close >= rest.len() {
+            return .Err(.InvalidEndpoint { reason: "origin has an unterminated IPv6 literal" })
+        }
+        let tail = rest[close + 1..]
+        if tail.is_empty() {
+            (rest[1..close].clone(), .None)
+        } else if tail.starts_with(":") {
+            (rest[1..close].clone(), .Some(tail[1..].clone()))
+        } else {
+            return .Err(.InvalidEndpoint { reason: "origin has a malformed port" })
+        }
+    } else {
+        let colon = std.bytes.find_byte(rest, 0, rest.len(), 58)
+        if colon < rest.len() {
+            (rest[..colon].clone(), .Some(rest[colon + 1..].clone()))
+        } else {
+            (rest.clone(), .None)
+        }
+    }
+    if host.is_empty() {
+        return .Err(.InvalidEndpoint { reason: "origin must include a host" })
+    }
+    if host.contains(":") {
+        return .Err(.InvalidEndpoint { reason: "origin has an unbracketed IPv6 literal" })
+    }
+    let port: u16 = match port_text {
+        .None => 443,
+        .Some(text) => {
+            if text.is_empty() || text.len() > 5 {
+                return .Err(.InvalidEndpoint { reason: "origin has a malformed port" })
+            }
+            let value: u64 = 0
+            for index in 0..text.len() {
+                let byte = text.byte(index)
+                if byte < 48 || byte > 57 {
+                    return .Err(.InvalidEndpoint { reason: "origin has a malformed port" })
+                }
+                value = value * 10 + (byte - 48).to_u64()
+            }
+            if value == 0 || value > 65535 {
+                return .Err(.InvalidEndpoint { reason: "origin has a malformed port" })
+            }
+            value.to_u16()
+        },
+    }
+    .Ok(HttpTarget { host, port, show_port: port != 443 })
+}
+
+priv fn cert_reason(fault: tls.CertError) -> str {
+    match fault {
+        .NameMismatch => TLS_REASON_HOST_MISMATCH,
+        .Expired => TLS_REASON_EXPIRED,
+        .NotYetValid => TLS_REASON_NOT_YET_VALID,
+        .UnknownIssuer => TLS_REASON_UNKNOWN_ISSUER,
+        _ => TLS_REASON_CERT,
+    }
+}
+
+priv fn tls_failure(error: tls.Error) -> TransportFailure {
+    match error {
+        .Cert { fault, .. } => .TlsRejected { reason: cert_reason(fault) },
+        .Alert { .. } => .TlsRejected { reason: TLS_REASON_ALERT },
+        .Protocol { .. } => .TlsRejected { reason: TLS_REASON_PROTOCOL },
+        .Truncated { .. } => .Io,
+        .Io { .. } => .Io,
+        .Disabled => .TlsUnavailable { reason: "tls layer disabled" },
+    }
+}
+
+priv fn is_token_byte(byte: u8) -> bool {
+    let alpha = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    let digit = byte >= 48 && byte <= 57
+    if alpha || digit {
+        return true
+    }
+    byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38 || byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126
+}
+
+priv fn header_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 {
+        return false
+    }
+    for index in 0..name.len() {
+        if !is_token_byte(name.byte(index)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn header_value_valid(value: str) -> bool {
+    if value.len() > 4096 {
+        return false
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if (byte < 32 && byte != 9) || byte == 127 {
+            return false
+        }
+    }
+    true
+}
+
+// Headers a caller may never set: framing and identity are owned by the send boundary,
+// so request smuggling and credential smuggling are rejected rather than normalized.
+priv fn header_reserved(name: str) -> bool {
+    let lowered = std.text.ascii_lower_str(name)
+    lowered == "host" || lowered == "authorization" || lowered == "proxy-authorization" || lowered == "content-length" || lowered == "transfer-encoding" || lowered == "connection" || lowered == "upgrade" || lowered == "te" || lowered == "trailer" || lowered == "expect" || lowered == "keep-alive" || lowered.starts_with("proxy-")
+}
+
+priv fn build_request_head(
+    method: TransportMethod,
+    path: str,
+    request_headers: Vec<TransportHeader>,
+    body_len: u64,
+    target: HttpTarget,
+    credential: str,
+) -> Result<Vec<u8>, TransportFailure> {
+    if !header_value_valid(credential) {
+        return .Err(.RequestRejected { reason: "credential contains control bytes" })
+    }
+    let out: Vec<u8> = []
+    let verb = match method {
+        .Get => "GET",
+        .Post => "POST",
+    }
+    out.push_str("${verb} ${path} HTTP/1.1\r\n")
+    let authority = if target.show_port { "${target.host}:${target.port}" } else { target.host }
+    if !header_value_valid(authority) {
+        return .Err(.RequestRejected { reason: "host header is invalid" })
+    }
+    out.push_str("Host: ${authority}\r\n")
+    out.push_str("Connection: close\r\n")
+    let count: u64 = 2
+    for header in request_headers {
+        if !header_name_valid(header.name) || !header_value_valid(header.value) {
+            return .Err(.RequestRejected { reason: "invalid header" })
+        }
+        if header_reserved(header.name) {
+            return .Err(.RequestRejected { reason: "reserved header" })
+        }
+        count += 1
+        if count > HTTPS_MAX_HEADER_COUNT {
+            return .Err(.RequestRejected { reason: "header count exceeds budget" })
+        }
+        out.push_str("${header.name}: ${header.value}\r\n")
+    }
+    if body_len > 0 {
+        out.push_str("content-length: ${body_len}\r\n")
+    }
+    // Credential injection point: only the send boundary builds this header.
+    out.push_str("Authorization: Bearer ${credential}\r\n")
+    out.push_str("\r\n")
+    if out.len() > HTTPS_MAX_HEADER_BYTES {
+        return .Err(.RequestRejected { reason: "request header budget exceeded" })
+    }
+    .Ok(out)
+}
+
+priv fn parse_status_line(line: [u8]) -> Result<u64, TransportFailure> {
+    if line.len() > HTTPS_MAX_LINE_BYTES {
+        return .Err(.MalformedResponse { reason: "status-line" })
+    }
+    let space1 = std.bytes.find_byte(line, 0, line.len(), 32)
+    if space1 == 0 || space1 >= line.len() {
+        return .Err(.MalformedResponse { reason: "status-line" })
+    }
+    let version = std.text.from_utf8_slice(line[..space1]) catch {
+        _ => return .Err(.MalformedResponse { reason: "status-line" }),
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err(.MalformedResponse { reason: "status-line" })
+    }
+    let rest = line[space1 + 1..]
+    if rest.len() < 3 {
+        return .Err(.MalformedResponse { reason: "status-line" })
+    }
+    let status: u64 = 0
+    for index in 0..3 {
+        let byte = rest[index]
+        if byte < 48 || byte > 57 {
+            return .Err(.MalformedResponse { reason: "status-line" })
+        }
+        status = status * 10 + (byte - 48).to_u64()
+    }
+    if rest.len() > 3 && rest[3] != 32 {
+        return .Err(.MalformedResponse { reason: "status-line" })
+    }
+    .Ok(status)
+}
+
+priv fn parse_u64_digits(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 20 {
+        return .None
+    }
+    let parsed: u64 = 0
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        let next = parsed * 10 + (byte - 48).to_u64()
+        if next < parsed {
+            return .None
+        }
+        parsed = next
+    }
+    .Some(parsed)
+}
+
+priv fn trim_ows_start(line: [u8], start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end && (line[at] == 32 || line[at] == 9) {
+        at += 1
+    }
+    at
+}
+
+priv fn trim_ows_end(line: [u8], start: u64, end: u64) -> u64 {
+    let stop = end
+    while stop > start && (line[stop - 1] == 32 || line[stop - 1] == 9) {
+        stop -= 1
+    }
+    stop
+}
+
+// Parses one response head from absolute offset `base` of `plain`. Returns `.None`
+// while the head is incomplete. `body_at` is absolute.
+priv fn parse_response_head(plain: [u8], base: u64) -> Option<ResponseHead> fails { TransportFailure } {
+    let marker: [u8; 4] = [13, 10, 13, 10]
+    let end = std.bytes.find(plain, base, plain.len(), marker)
+    if end >= plain.len() {
+        if plain.len() - base > HTTPS_MAX_HEADER_BYTES {
+            fail .MalformedResponse { reason: "header budget exceeded" }
+        }
+        return .None
+    }
+    if end - base > HTTPS_MAX_HEADER_BYTES {
+        fail .MalformedResponse { reason: "header budget exceeded" }
+    }
+    let head_end = end + 4
+    let at: u64 = base
+    let status_start = at
+    let status_end = std.bytes.next_line(plain, mut at)
+    let status = parse_status_line(plain[status_start..status_end])?
+    if status == 101 {
+        fail .MalformedResponse { reason: "upgrade refused" }
+    }
+    let headers: Vec<TransportHeader> = []
+    let content_length: Option<u64> = .None
+    let chunked = false
+    let seen_te = false
+    while at < end {
+        let start = at
+        let line_end = std.bytes.next_line(plain, mut at)
+        let line = plain[start..line_end]
+        if line.len() > HTTPS_MAX_LINE_BYTES {
+            fail .MalformedResponse { reason: "header line too long" }
+        }
+        if line.is_empty() {
+            fail .MalformedResponse { reason: "header framing" }
+        }
+        if line[0] == 32 || line[0] == 9 {
+            fail .MalformedResponse { reason: "obs-fold header" }
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len(), 58)
+        if colon >= line.len() || colon == 0 {
+            fail .MalformedResponse { reason: "malformed header" }
+        }
+        let name = std.text.from_utf8_slice(line[..colon]) catch {
+            _ => fail .MalformedResponse { reason: "malformed header name" },
+        }
+        if !header_name_valid(name) {
+            fail .MalformedResponse { reason: "malformed header name" }
+        }
+        let trimmed_start = trim_ows_start(line, colon + 1, line.len())
+        let trimmed_end = trim_ows_end(line, trimmed_start, line.len())
+        let value = std.text.from_utf8_slice(line[trimmed_start..trimmed_end]) catch {
+            _ => fail .MalformedResponse { reason: "malformed header value" },
+        }
+        if !header_value_valid(value) {
+            fail .MalformedResponse { reason: "malformed header value" }
+        }
+        headers.push(TransportHeader { name: name.clone(), value: value.clone() })
+        if headers.len() > HTTPS_MAX_HEADER_COUNT {
+            fail .MalformedResponse { reason: "header count exceeds budget" }
+        }
+        let lowered = std.text.ascii_lower_str(name)
+        if lowered == "content-length" {
+            let .Some(parsed) = parse_u64_digits(value) else {
+                fail .MalformedResponse { reason: "content-length" }
+            }
+            match content_length {
+                .Some(previous) => {
+                    if previous != parsed {
+                        fail .MalformedResponse { reason: "conflicting content-length" }
+                    }
+                },
+                .None => content_length = .Some(parsed),
+            }
+        }
+        if lowered == "transfer-encoding" {
+            if seen_te || std.text.ascii_lower_str(value) != "chunked" {
+                fail .MalformedResponse { reason: "unsupported transfer-encoding" }
+            }
+            seen_te = true
+            chunked = true
+        }
+        if lowered == "content-encoding" {
+            let encoding = std.text.ascii_lower_str(value)
+            if encoding != "identity" {
+                fail .MalformedResponse { reason: "unsupported content-encoding" }
+            }
+        }
+    }
+    if chunked && content_length is .Some(_) {
+        fail .MalformedResponse { reason: "conflicting framing" }
+    }
+    let no_body = status < 200 || status == 204 || status == 304
+    .Some(ResponseHead {
+        status,
+        headers,
+        body_at: head_end,
+        content_length,
+        chunked,
+        no_body,
+    })
+}
+
+priv fn hex_value(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 {
+        return .Some((byte - 48).to_u64())
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some((byte - 97 + 10).to_u64())
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some((byte - 65 + 10).to_u64())
+    }
+    .None
+}
+
+// Tries to decode a complete chunked body starting at `from`, appending decoded bytes to
+// `out` (cleared on each attempt). `limit` bounds the decoded body before it materializes.
+priv fn try_decode_chunked(plain: [u8], from: u64, limit: u64, mut out: Vec<u8>) -> ChunkDecode {
+    out.clear()
+    let at = from
+    let total: u64 = 0
+    loop {
+        let raw_end = std.bytes.find_byte(plain, at, plain.len(), 10)
+        if raw_end >= plain.len() {
+            return .Incomplete
+        }
+        let line_end = if raw_end > at && plain[raw_end - 1] == 13 { raw_end - 1 } else { raw_end }
+        if line_end - at > HTTPS_MAX_CHUNK_LINE_BYTES {
+            return .Bad
+        }
+        let size_end = std.bytes.find_byte(plain, at, line_end, 59)
+        let digits_end = if size_end < line_end { size_end } else { line_end }
+        let size_at = trim_ows_start(plain, at, digits_end)
+        let size_stop = trim_ows_end(plain, size_at, digits_end)
+        if size_stop == size_at {
+            return .Bad
+        }
+        let size: u64 = 0
+        let index = size_at
+        while index < size_stop {
+            let .Some(digit) = hex_value(plain[index]) else {
+                return .Bad
+            }
+            let next = size * 16 + digit
+            if next < size || next > limit {
+                return .TooLarge
+            }
+            size = next
+            index += 1
+        }
+        let body_start = raw_end + 1
+        if size == 0 {
+            let cursor = body_start
+            loop {
+                let trailer_end = std.bytes.find_byte(plain, cursor, plain.len(), 10)
+                if trailer_end >= plain.len() {
+                    return .Incomplete
+                }
+                let trailer_len = trailer_end + 1 - cursor
+                if trailer_len > HTTPS_MAX_LINE_BYTES {
+                    return .Bad
+                }
+                if trailer_len <= 2 {
+                    return .Done { body_at_end: trailer_end + 1 }
+                }
+                cursor = trailer_end + 1
+            }
+        }
+        let next_total = total + size
+        if next_total < total || next_total > limit {
+            return .TooLarge
+        }
+        total = next_total
+        if plain.len() < body_start + size + 2 {
+            return .Incomplete
+        }
+        if plain[body_start + size] != 13 || plain[body_start + size + 1] != 10 {
+            return .Bad
+        }
+        out.push_bytes(plain[body_start..body_start + size])
+        at = body_start + size + 2
+    }
+}
+
+priv fn cancel_requested(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(cancel) { inner => std.sync.Atomic.load(inner, std.sync.Ordering.SeqCst) }
+}
+
+priv fn sock_try_send(fd: std.os.Fd, wire: std.bytes.Bytes, from: u64) -> SockStep needs { std.sys.Net } {
+    let count = std.sys.Net.send_from(fd, wire, from) catch {
+        error => {
+            if error.kind is .WouldBlock {
+                return .Blocked
+            }
+            return .Closed
+        },
+    }
+    if count == 0 {
+        .Closed
+    } else {
+        .Moved(count)
+    }
+}
+
+priv fn sock_recv_into(fd: std.os.Fd, mut rx: Vec<u8>, mut scratch: std.bytes.Bytes) -> SockStep needs { std.sys.Net } {
+    scratch.clear()
+    let count = std.sys.Net.recv_upto(fd, mut scratch, HTTPS_RECV_CHUNK_BYTES) catch {
+        error => {
+            if error.kind is .WouldBlock {
+                return .Blocked
+            }
+            return .Closed
+        },
+    }
+    if count == 0 {
+        .Closed
+    } else {
+        rx.push_bytes(scratch.view_of())
+        .Moved(count)
+    }
+}
+
+priv fn sock_wait(fd: std.os.Fd, want_write: bool, deadline_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Poll, std.sys.Clock } fails { TransportFailure } {
+    if cancel_requested(cancel) {
+        fail .Cancelled
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail .Timeout { timeout_ms: 0 }
+    }
+    let remaining = deadline_ns - now
+    let slice = if remaining < HTTPS_POLL_SLICE_NS { remaining } else { HTTPS_POLL_SLICE_NS }
+    let interest = if want_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let poller = std.sys.Poll.open() catch {
+        error => {
+            let _ = error
+            fail .Io
+        },
+    }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch {
+        error => {
+            let _ = error
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Io
+        },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(slice)) catch {
+        error => {
+            let _ = error
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Io
+        },
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    if cancel_requested(cancel) {
+        fail .Cancelled
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail .Timeout { timeout_ms: 0 }
+    }
+}
+
+// Sends all of `data` under the deadline, polling between bounded slices. The buffer is
+// consumed and freed whether the send completes or not.
+priv fn sock_send_all(fd: std.os.Fd, move data: Vec<u8>, deadline_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>, timeout_ms: u64) -> Result<(), TransportFailure> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = std.bytes.Bytes.from_vec(move data)
+    let sent: u64 = 0
+    while sent < wire.len() {
+        match sock_try_send(fd, wire, sent) {
+            .Moved(count) => sent += count,
+            .Blocked => {
+                sock_wait(fd, true, deadline_ns, cancel) catch {
+                    failure => {
+                        if failure is .Timeout { .. } {
+                            return .Err(.Timeout { timeout_ms })
+                        }
+                        return .Err(failure)
+                    },
+                }
+            },
+            .Closed => return .Err(.Io),
+        }
+    }
+    .Ok(())
+}
+
+// Maps a `sock_wait` failure to the request's total timeout when the deadline expired.
+priv fn wait_failure(failure: TransportFailure, timeout_ms: u64) -> TransportFailure {
+    if failure is .Timeout { .. } {
+        .Timeout { timeout_ms }
+    } else {
+        failure
+    }
+}
+
+priv fn https_seed() -> Result<[u8; 32], TransportFailure> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch {
+        error => {
+            let _ = error
+            return .Err(.Io)
+        },
+    }
+    if bytes.len() != 32 {
+        return .Err(.Io)
+    }
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, bytes.view_of())
+    .Ok(seed)
+}
+
+// Drives one bounded request/response exchange over an established socket and TLS
+// handle. Borrows both; owns only plain buffers, so failure exits need no cleanup.
+// Returns the response plus any not-yet-sent TLS bytes for the caller to flush.
+priv fn drive_exchange(
+    conn: tls.Conn,
+    fd: std.os.Fd,
+    move request_head: Vec<u8>,
+    body: [u8],
+    timeout_ms: u64,
+    deadline_ns: u64,
+    max_response_bytes: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (TransportResponse, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportFailure } {
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    loop {
+        if cancel_requested(cancel) {
+            fail .Cancelled
+        }
+        let step = tls.Tls.step(conn, mut rx, mut tx) catch {
+            error => fail tls_failure(error),
+        }
+        sock_send_all(fd, move tx, deadline_ns, cancel, timeout_ms)?
+        tx = []
+        if step is .NeedMore {
+            let scratch = std.bytes.Bytes.with_capacity(HTTPS_RECV_CHUNK_BYTES)
+            match sock_recv_into(fd, mut rx, mut scratch) {
+                .Moved(_) => (),
+                .Blocked => {
+                    sock_wait(fd, false, deadline_ns, cancel) catch {
+                        failure => fail wait_failure(failure, timeout_ms),
+                    }
+                },
+                .Closed => fail .Io,
+            }
+        } else {
+            break
+        }
+    }
+
+    tls.Tls.seal_pair(conn, request_head.view_of(), body, mut tx) catch {
+        error => fail tls_failure(error),
+    }
+    sock_send_all(fd, move tx, deadline_ns, cancel, timeout_ms)?
+    tx = []
+
+    let plain: Vec<u8> = []
+    let decoded: Vec<u8> = []
+    let scratch = std.bytes.Bytes.with_capacity(HTTPS_RECV_CHUNK_BYTES)
+    let head: Option<ResponseHead> = .None
+    let scan_from: u64 = 0
+    let interim: u64 = 0
+    let peer_closed = false
+    let tcp_eof = false
+    let response: Option<TransportResponse> = .None
+    while response is .None {
+        if cancel_requested(cancel) {
+            fail .Cancelled
+        }
+        if head is .None {
+            let parsed = parse_response_head(plain, scan_from)?
+            if parsed is .Some(candidate) {
+                if candidate.status < 200 {
+                    interim += 1
+                    if interim > HTTPS_MAX_INTERIM_HEADS {
+                        fail .MalformedResponse { reason: "too many interim responses" }
+                    }
+                    scan_from = candidate.body_at
+                } else {
+                    head = parsed
+                }
+            }
+        }
+        if head is .Some(parsed) {
+            let body_text: Option<str> = .None
+            if parsed.no_body {
+                body_text = .Some("")
+            } else if parsed.chunked {
+                match try_decode_chunked(plain, parsed.body_at, max_response_bytes, mut decoded) {
+                    .Done { .. } => {
+                        body_text = .Some(std.text.from_utf8_slice(decoded.view_of()) catch {
+                            _ => fail .MalformedResponse { reason: "body not utf-8" },
+                        })
+                    },
+                    .TooLarge => fail .ResponseTooLarge { limit: max_response_bytes },
+                    .Bad => fail .MalformedResponse { reason: "chunked framing" },
+                    .Incomplete => (),
+                }
+            } else if parsed.content_length is .Some(size) {
+                if size > max_response_bytes {
+                    fail .ResponseTooLarge { limit: max_response_bytes }
+                }
+                if plain.len() >= parsed.body_at + size {
+                    body_text = .Some(std.text.from_utf8_slice(plain[parsed.body_at..parsed.body_at + size]) catch {
+                        _ => fail .MalformedResponse { reason: "body not utf-8" },
+                    })
+                }
+            } else if peer_closed {
+                body_text = .Some(std.text.from_utf8_slice(plain[parsed.body_at..]) catch {
+                    _ => fail .MalformedResponse { reason: "body not utf-8" },
+                })
+            }
+            match body_text {
+                .Some(text) => {
+                    let .Some(finished) = head else {
+                        fail .MalformedResponse { reason: "internal head state" }
+                    }
+                    response = .Some(TransportResponse { status: finished.status, headers: finished.headers.clone(), body: text })
+                },
+                .None => {
+                    if plain.len() - parsed.body_at > max_response_bytes {
+                        fail .ResponseTooLarge { limit: max_response_bytes }
+                    }
+                },
+            }
+        }
+        if response is .None {
+            let grew = false
+            let draining = true
+            while draining {
+                let opened = tls.Tls.open_record(conn, mut rx, mut plain, mut tx) catch {
+                    error => fail tls_failure(error),
+                }
+                match opened {
+                    .NeedMore => draining = false,
+                    .Data => grew = true,
+                    .Handled => (),
+                    .PeerClosed => {
+                        peer_closed = true
+                        draining = false
+                    },
+                }
+            }
+            if !tx.is_empty() {
+                sock_send_all(fd, move tx, deadline_ns, cancel, timeout_ms)?
+                tx = []
+            }
+            if response is .None && !peer_closed && !tcp_eof {
+                match sock_recv_into(fd, mut rx, mut scratch) {
+                    .Moved(_) => grew = true,
+                    .Blocked => {
+                        sock_wait(fd, false, deadline_ns, cancel) catch {
+                            failure => fail wait_failure(failure, timeout_ms),
+                        }
+                    },
+                    .Closed => tcp_eof = true,
+                }
+            }
+            if response is .None && !grew && (peer_closed || (tcp_eof && rx.is_empty())) {
+                // The stream ended with an incomplete body: truncation is not success.
+                fail .Io
+            }
+        }
+    }
+
+    let .Some(final_response) = response else {
+        fail .MalformedResponse { reason: "internal response state" }
+    }
+    (final_response, tx)
+}
+
+// One bounded request/response exchange. The TLS handle is consumed exactly once on
+// every path: `close_notify` on success, `close` on failure.
+priv fn https_exchange(
+    request: TransportRequest,
+    allowed_origin: str,
+    credential: str,
+    roots: std.sync.Shared<tls.TrustStore>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    now: std.time.Timestamp,
+) -> TransportResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportFailure } {
+    if cancel_requested(cancel) {
+        fail .Cancelled
+    }
+    if request.endpoint.origin != allowed_origin {
+        fail .InvalidEndpoint { reason: "origin not allowlisted" }
+    }
+    match TransportEndpoint.new(request.endpoint.origin, request.endpoint.path) {
+        .Ok(_) => (),
+        .Err(failure) => fail failure,
+    }
+    if request.body.len() > MAX_TRANSPORT_BODY_BYTES {
+        fail .BodyTooLarge { limit: MAX_TRANSPORT_BODY_BYTES }
+    }
+    let target = https_target(request.endpoint.origin)?
+    let request_head = build_request_head(request.method, request.endpoint.path, request.headers, request.body.len(), target, credential)?
+    let timeout_ms = request.timeout_ms
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + timeout_ms * 1000000
+    let connect_budget = if timeout_ms < HTTPS_CONNECT_TIMEOUT_MS { timeout_ms } else { HTTPS_CONNECT_TIMEOUT_MS }
+    let connect_deadline_ns = started_ns + connect_budget * 1000000
+
+    let resolved = std.sys.Dns.resolve(target.host) catch {
+        error => {
+            let _ = error
+            fail .Io
+        },
+    }
+    // Exactly one address is used; there is no fallback across resolved candidates.
+    let addresses = std.sys.SocketAddr.from_dns(resolved, target.port) catch {
+        error => {
+            let _ = error
+            fail .Io
+        },
+    }
+    let .Some(address) = addresses.get_view(0) else {
+        fail .Io
+    }
+    let started = std.sys.Net.connect_start(address) catch {
+        error => {
+            let _ = error
+            fail .Io
+        },
+    }
+    let fd = match started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            sock_wait(fd, true, connect_deadline_ns, cancel) catch {
+                failure => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail wait_failure(failure, timeout_ms)
+                },
+            }
+            std.sys.Net.connect_finish(fd) catch {
+                error => {
+                    let _ = error
+                    std.sys.Net.close_quiet(move fd)
+                    fail .Io
+                },
+            }
+            fd
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let seed = https_seed()?
+    let server_name = tls.ServerName.parse(target.host) catch {
+        error => {
+            let _ = error
+            fail .InvalidEndpoint { reason: "host is not a valid server name" }
+        },
+    }
+    let conn = tls.Tls.open_client(server_name, roots, ["http/1.1"], [], seed, now) catch {
+        error => fail tls_failure(error),
+    }
+
+    let body_bytes = std.bytes.of_str(request.body)
+    let outcome = try {
+        drive_exchange(conn, fd, request_head, body_bytes.view_of(), timeout_ms, deadline_ns, request.max_response_bytes, cancel)?
+    }
+    match outcome {
+        .Ok((response, tail)) => {
+            let tail_tx = tail
+            let queued = tls.Tls.close_notify(move conn, mut tail_tx)
+            if queued && !tail_tx.is_empty() {
+                // Best-effort close_notify flush; no failing exit remains on this path.
+                match sock_send_all(fd, move tail_tx, deadline_ns, cancel, timeout_ms) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            response
+        },
+        .Err(failure) => {
+            tls.Tls.close(move conn)
+            fail failure
+        },
+    }
+}
+
+// The bounded send entry point. The caller supplies the strict origin allowlist; the
+// production wiring passes only `https://api.typesafe.ai`, and tests pass their local
+// server origin. Cancellation is an additive cooperative flag checked between polls.
+priv fn https_send(
+    request: TransportRequest,
+    allowed_origin: str,
+    credential: str,
+    roots: std.sync.Shared<tls.TrustStore>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    now: std.time.Timestamp,
+) -> TransportOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match try https_exchange(request, allowed_origin, credential, roots, cancel, now) {
+        .Ok(response) => .Response(response),
+        .Err(failure) => .Failed(failure),
+    }
+}

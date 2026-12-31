@@ -22,12 +22,12 @@ authority.
 
 | Capability | Status | Evidence |
 |---|---|---|
-| Contract compile/validate/fingerprints (Noul/Choice/Score/Box/Bundle) | verified | `blood test`, upstream goldens in `contracts.blood` |
-| System One codec (POST /v1/systemone, GET /v1/models) | verified offline | [docs/system-one-conformance.md](docs/system-one-conformance.md), `system_one.blood` tests |
-| Fixture provider (provenance-labeled, identity-matched) | verified | `fixture_provider.blood` tests |
-| Fake provider (legacy deterministic) | verified, unchanged | `providers.blood`, `engine.blood` tests |
-| Typed state validation and projection | verified | `state.blood` tests |
-| Recording and offline replay | verified | `recording.blood` tests |
+| Contract compile/validate/fingerprints (Noul/Choice/Score/Box/Bundle) | verified | `blood test`, upstream goldens in `src/contracts/parser.blood` and `src/contracts/fingerprint.blood` |
+| System One codec (POST /v1/systemone, GET /v1/models) | verified offline | [docs/system-one-conformance.md](docs/system-one-conformance.md), `src/protocol/system_one/` tests |
+| Fixture provider (provenance-labeled, identity-matched) | verified | `src/fixture_provider.blood` tests |
+| Fake provider (legacy deterministic) | verified, unchanged | `src/providers.blood`, `src/engine.blood` tests |
+| Typed state validation and projection | verified | `src/state/{projection,schema_io,types,validation}.blood` |
+| Recording and offline replay | verified | `src/evidence/{record,replay,storage,tests,types}.blood` |
 | Live TypeSafe HTTPS | **blocked** | [docs/security-model.md](docs/security-model.md); zero network calls by construction |
 | Liquid provider parity | not in scope | follow-up only |
 
@@ -145,4 +145,4 @@ screening (BloodSentinel) is defense-in-depth, not a security boundary.
 ## License
 
 Apache-2.0. The synthetic workbench image fixture is original generated content
-under the same license ([fixtures/system_one/ASSETS.md](fixtures/system_one/ASSETS.md)).
+under the same license ([tests/fixtures/system_one/ASSETS.md](tests/fixtures/system_one/ASSETS.md)).

@@ -1,0 +1,86 @@
+namespace bloodjev
+
+test "secrets are redacted and the memory store supports rotation and logout" {
+    let store = memory_credential_store_new()
+    let .Ok(secret) = secret_from_text("memory-canary-value") else {
+        assert false
+        return
+    }
+    assert std.json.encode(secret.value) == "\"<REDACTED>\""
+    assert memory_credential_store_set(mut store, "bloodjev/personal", move secret).is_ok()
+    let .Ok(present) = memory_credential_store_status(store, "bloodjev/personal") else {
+        assert false
+        return
+    }
+    assert present
+    let .Ok(found) = memory_credential_store_get(store, "bloodjev/personal") else {
+        assert false
+        return
+    }
+    assert found is .Some(_)
+    if found is .Some(value) {
+        assert secret_expose(value) == "memory-canary-value"
+    }
+    let rejected = memory_credential_store_set(mut store, "bloodjev/personal", Secret { value: std.Redacted.new("") })
+    assert rejected is .Err(.InvalidSecret)
+    let .Ok(still_present) = memory_credential_store_get(store, "bloodjev/personal") else {
+        assert false
+        return
+    }
+    assert still_present is .Some(_)
+    if still_present is .Some(value) {
+        assert secret_expose(value) == "memory-canary-value"
+    }
+    let .Ok(other) = secret_from_text("second-profile-value") else {
+        assert false
+        return
+    }
+    assert memory_credential_store_set(mut store, "bloodjev/second", move other).is_ok()
+    assert memory_credential_store_delete(mut store, "bloodjev/personal").is_ok()
+    let .Ok(personal_status) = memory_credential_store_status(store, "bloodjev/personal") else {
+        assert false
+        return
+    }
+    let .Ok(second_status) = memory_credential_store_status(store, "bloodjev/second") else {
+        assert false
+        return
+    }
+    assert !personal_status
+    assert second_status
+}
+
+test "login preflight blocks before reading stdin or prompting" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("input-canary-value\n")
+        let before = std.sys.Stdio.Capture.stdin_left()
+        assert auth_login_preflight() is .Err(.LiveGateClosed)
+        assert std.sys.Stdio.Capture.stdin_left() == before
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "stdin secret input is bounded and removes one line ending" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("pipe-canary-value\r\n")
+        let .Ok(secret) = read_secret_pipe() else {
+            assert false
+            return
+        }
+        assert secret_expose(secret) == "pipe-canary-value"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+    provide { std.sys.Stdio.Capture } {
+        let oversized = ""
+        for _ in 0..(MAX_CREDENTIAL_BYTES + 3) {
+            oversized.push("x")
+        }
+        std.sys.Stdio.Capture.feed_text(oversized)
+        assert read_secret_pipe() is .Err(.InputTooLarge { limit: MAX_CREDENTIAL_BYTES })
+    }
+}
+
+test "protected file credentials fail closed without verified ownership checks" {
+    assert protected_file_store_opt_in() is .Err(.ProtectedFileUnavailable)
+}

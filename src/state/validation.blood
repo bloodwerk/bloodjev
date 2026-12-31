@@ -1,0 +1,645 @@
+namespace bloodjev
+
+// Typed state validation and projection (BJ-016). Semantics follow pinned PyJev
+// v0.2.1 (pyjev/state.py, pyjev/paths.py). Blood has no audited JSON Schema
+// package, so a documented bounded subset of Draft 2020-12 is supported and
+// every other keyword is rejected explicitly (docs/system-one-conformance.md).
+
+const MAX_SCHEMA_BYTES: u64 = 262144
+const MAX_SCHEMA_DEPTH: u64 = 16
+
+
+
+// ---------------------------------------------------------------------------
+// Bounded JSON Schema subset
+// ---------------------------------------------------------------------------
+
+fn schema_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch {
+                std.Malformed { .. } => return "invalid",
+            }
+            if parsed > 9000000000000000000.0 || parsed < -9000000000000000000.0 {
+                return "number"
+            }
+            let rounded = parsed.to_i64().to_f64()
+            if rounded == parsed { "integer" } else { "number" }
+        },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+fn type_matches(expected: str, value: std.json.Value) -> bool {
+    let actual = schema_type_name(value)
+    if expected == "number" {
+        return actual == "number" || actual == "integer"
+    }
+    expected == actual
+}
+
+fn schema_member(schema: std.json.Value, name: str) -> Option<std.json.Value> {
+    match schema {
+        .Object { keys, values } => {
+            let index: u64 = 0
+            while index < keys.len() {
+                if keys[index] == name {
+                    return .Some(values[index].clone())
+                }
+                index += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn is_type_name(name: str) -> bool {
+    name == "object" || name == "array" || name == "string" || name == "number" || name == "integer" || name == "boolean" || name == "null"
+}
+
+fn check_schema_value(schema: std.json.Value, depth: u64) -> Result<(), StateError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return .Err(.InvalidSchema { field: "depth" })
+    }
+    if schema is .Bool { .. } {
+        return .Ok(())
+    }
+    if !(schema is .Object { .. }) {
+        return .Err(.InvalidSchema { field: "schema" })
+    }
+    let keys = match schema {
+        .Object { keys, .. } => keys,
+        _ => return .Err(.InvalidSchema { field: "schema" }),
+    }
+    let index: u64 = 0
+    while index < keys.len() {
+        let keyword = keys[index]
+        let known = keyword == "$$schema" || keyword == "type" || keyword == "required" || keyword == "properties" || keyword == "additionalProperties" || keyword == "items" || keyword == "minItems" || keyword == "maxItems" || keyword == "minLength" || keyword == "maxLength" || keyword == "enum" || keyword == "const" || keyword == "minimum" || keyword == "maximum" || keyword == "exclusiveMinimum" || keyword == "exclusiveMaximum" || keyword == "minProperties" || keyword == "maxProperties"
+        if !known {
+            return .Err(.UnsupportedKeyword { keyword: keyword.clone() })
+        }
+        index += 1
+    }
+    if schema_member(schema, "type") is .Some(type_value) {
+        match type_value {
+            .Str { value: name } => {
+                if !is_type_name(name) {
+                    return .Err(.InvalidSchema { field: "type" })
+                }
+            },
+            .List { items } => {
+                if items.len() == 0 {
+                    return .Err(.InvalidSchema { field: "type" })
+                }
+                let position: u64 = 0
+                while position < items.len() {
+                    match items[position] {
+                        .Str { value: name } => {
+                            if !is_type_name(name) {
+                                return .Err(.InvalidSchema { field: "type" })
+                            }
+                        },
+                        _ => return .Err(.InvalidSchema { field: "type" }),
+                    }
+                    position += 1
+                }
+            },
+            _ => return .Err(.InvalidSchema { field: "type" }),
+        }
+    }
+    if schema_member(schema, "required") is .Some(required) {
+        match required {
+            .List { items } => {
+                let position: u64 = 0
+                while position < items.len() {
+                    match items[position] {
+                        .Str { .. } => (),
+                        _ => return .Err(.InvalidSchema { field: "required" }),
+                    }
+                    position += 1
+                }
+            },
+            _ => return .Err(.InvalidSchema { field: "required" }),
+        }
+    }
+    if schema_member(schema, "properties") is .Some(properties) {
+        if !(properties is .Object { .. }) {
+            return .Err(.InvalidSchema { field: "properties" })
+        }
+        let entries = match properties {
+            .Object { values, .. } => values,
+            _ => return .Err(.InvalidSchema { field: "properties" }),
+        }
+        let position: u64 = 0
+        while position < entries.len() {
+            check_schema_value(entries[position], depth + 1)?
+            position += 1
+        }
+    }
+    if schema_member(schema, "additionalProperties") is .Some(rule) {
+        check_schema_value(rule, depth + 1)?
+    }
+    if schema_member(schema, "items") is .Some(items) {
+        check_schema_value(items, depth + 1)?
+    }
+    if schema_member(schema, "enum") is .Some(allowed) {
+        match allowed {
+            .List { items } => {
+                if items.len() == 0 {
+                    return .Err(.InvalidSchema { field: "enum" })
+                }
+            },
+            _ => return .Err(.InvalidSchema { field: "enum" }),
+        }
+    }
+    let bounds = ["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"]
+    for keyword in bounds {
+        if schema_member(schema, keyword) is .Some(value) {
+            match value {
+                .Number { .. } => (),
+                _ => return .Err(.InvalidSchema { field: keyword.clone() }),
+            }
+        }
+    }
+    let numbers = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]
+    for keyword in numbers {
+        if schema_member(schema, keyword) is .Some(value) {
+            match value {
+                .Number { .. } => (),
+                _ => return .Err(.InvalidSchema { field: keyword.clone() }),
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn json_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    let left_result = canonical_json(left)
+    let right_result = canonical_json(right)
+    let left_text = match left_result {
+        .Ok(text) => text,
+        .Err(_) => return false,
+    }
+    let right_text = match right_result {
+        .Ok(text) => text,
+        .Err(_) => return false,
+    }
+    left_text == right_text
+}
+
+fn string_length(text: str) -> u64 {
+    let count = 0
+    for character in text.chars() {
+        let _ = character
+        count += 1
+    }
+    count
+}
+
+fn number_of(field: str, schema: std.json.Value) -> Result<f64, StateError> {
+    match schema_member(schema, field) {
+        .Some(value) => match value {
+            .Number { value: number } => {
+                let parsed = std.num.parse_f64(number.text) catch {
+                    _ => return .Err(.InvalidSchema { field: field.clone() }),
+                }
+                if !std.f64.is_finite(parsed) {
+                    return .Err(.InvalidSchema { field: field.clone() })
+                }
+                .Ok(parsed)
+            },
+            _ => .Err(.InvalidSchema { field: field.clone() }),
+        },
+        .None => .Err(.InvalidSchema { field: field.clone() }),
+    }
+}
+
+fn observed_number(value: std.json.Value) -> Result<f64, StateError> {
+    match value {
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch {
+                _ => return .Err(.InvalidSchema { field: "value" }),
+            }
+            if !std.f64.is_finite(parsed) {
+                return .Err(.InvalidSchema { field: "value" })
+            }
+            .Ok(parsed)
+        },
+        _ => .Err(.InvalidSchema { field: "value" }),
+    }
+}
+
+fn count_of(field: str, schema: std.json.Value) -> Result<Option<u64>, StateError> {
+    if schema_member(schema, field) is .Some(_) {
+        let parsed = number_of(field, schema)?
+        let rounded = parsed.to_i64()
+        if rounded < 0 || rounded.to_f64() != parsed {
+            return .Err(.InvalidSchema { field: field.clone() })
+        }
+        .Ok(.Some(rounded.to_u64()))
+    } else {
+        .Ok(.None)
+    }
+}
+
+fn validate_against(schema: std.json.Value, value: std.json.Value, path: str) -> Result<(), StateError> {
+    if schema is .Bool { value: flag } {
+        if flag {
+            return .Ok(())
+        }
+        return .Err(.ConstraintViolated { path: path.clone(), constraint: "false schema" })
+    }
+    if !(schema is .Object { .. }) {
+        return .Err(.InvalidSchema { field: path.clone() })
+    }
+    if schema_member(schema, "type") is .Some(expected) {
+        let matched = false
+        match expected {
+            .Str { value: name } => {
+                if type_matches(name, value) {
+                    matched = true
+                }
+            },
+            .List { items } => {
+                let position: u64 = 0
+                while position < items.len() {
+                    match items[position] {
+                        .Str { value: name } => {
+                            if type_matches(name, value) {
+                                matched = true
+                            }
+                        },
+                        _ => (),
+                    }
+                    position += 1
+                }
+            },
+            _ => (),
+        }
+        if !matched {
+            return .Err(.TypeMismatch { path: path.clone() })
+        }
+    }
+    if schema_member(schema, "const") is .Some(expected) {
+        if !json_equal(expected, value) {
+            return .Err(.ConstraintViolated { path: path.clone(), constraint: "const" })
+        }
+    }
+    if schema_member(schema, "enum") is .Some(allowed) {
+        match allowed {
+            .List { items } => {
+                let found = false
+                let position: u64 = 0
+                while position < items.len() {
+                    if json_equal(items[position], value) {
+                        found = true
+                    }
+                    position += 1
+                }
+                if !found {
+                    return .Err(.ConstraintViolated { path: path.clone(), constraint: "enum" })
+                }
+            },
+            _ => return .Err(.InvalidSchema { field: "enum" }),
+        }
+    }
+    if value is .Object { keys, values } {
+        if schema_member(schema, "required") is .Some(required) {
+            match required {
+                .List { items } => {
+                    let position: u64 = 0
+                    while position < items.len() {
+                        match items[position] {
+                            .Str { value: name } => {
+                                if !object_has(value, name) {
+                                    return .Err(.MissingRequired { path: "${path}.${name}" })
+                                }
+                            },
+                            _ => (),
+                        }
+                        position += 1
+                    }
+                },
+                _ => (),
+            }
+        }
+        if schema_member(schema, "properties") is .Some(properties) {
+            let index: u64 = 0
+            while index < keys.len() {
+                if schema_member(properties, keys[index]) is .Some(member) {
+                    validate_against(member, values[index], "${path}.${keys[index]}")?
+                }
+                index += 1
+            }
+        }
+        if schema_member(schema, "additionalProperties") is .Some(rule) {
+            let properties = schema_member(schema, "properties")
+            let index: u64 = 0
+            while index < keys.len() {
+                let declared = false
+                if properties is .Some(table) {
+                    if schema_member(table, keys[index]) is .Some(_) {
+                        declared = true
+                    }
+                }
+                if !declared {
+                    if rule is .Bool { value: flag } {
+                        if !flag {
+                            return .Err(.UnexpectedProperty { path: "${path}.${keys[index]}" })
+                        }
+                    } else {
+                        validate_against(rule, values[index], "${path}.${keys[index]}")?
+                    }
+                }
+                index += 1
+            }
+        }
+        let minimum = count_of("minProperties", schema)?
+        if minimum is .Some(bound) {
+            if keys.len() < bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "minProperties" })
+            }
+        }
+        let maximum = count_of("maxProperties", schema)?
+        if maximum is .Some(bound) {
+            if keys.len() > bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "maxProperties" })
+            }
+        }
+    }
+    if value is .List { items } {
+        if schema_member(schema, "items") is .Some(item_schema) {
+            let index: u64 = 0
+            while index < items.len() {
+                validate_against(item_schema, items[index], "${path}[${index}]")?
+                index += 1
+            }
+        }
+        let minimum = count_of("minItems", schema)?
+        if minimum is .Some(bound) {
+            if items.len() < bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "minItems" })
+            }
+        }
+        let maximum = count_of("maxItems", schema)?
+        if maximum is .Some(bound) {
+            if items.len() > bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "maxItems" })
+            }
+        }
+    }
+    if value is .Str { value: text } {
+        let length = string_length(text)
+        let minimum = count_of("minLength", schema)?
+        if minimum is .Some(bound) {
+            if length < bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "minLength" })
+            }
+        }
+        let maximum = count_of("maxLength", schema)?
+        if maximum is .Some(bound) {
+            if length > bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "maxLength" })
+            }
+        }
+    }
+    if value is .Number { .. } {
+        let observed = observed_number(value)?
+        if schema_member(schema, "minimum") is .Some(_) {
+            let bound = number_of("minimum", schema)?
+            if observed < bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "minimum" })
+            }
+        }
+        if schema_member(schema, "maximum") is .Some(_) {
+            let bound = number_of("maximum", schema)?
+            if observed > bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "maximum" })
+            }
+        }
+        if schema_member(schema, "exclusiveMinimum") is .Some(_) {
+            let bound = number_of("exclusiveMinimum", schema)?
+            if observed <= bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "exclusiveMinimum" })
+            }
+        }
+        if schema_member(schema, "exclusiveMaximum") is .Some(_) {
+            let bound = number_of("exclusiveMaximum", schema)?
+            if observed >= bound {
+                return .Err(.ConstraintViolated { path: path.clone(), constraint: "exclusiveMaximum" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_state_schema(schema: std.json.Value) -> Result<(), StateError> {
+    check_schema_value(schema, 1)
+}
+
+pub fn validate_state(state: std.json.Value, schema: std.json.Value) -> Result<(), StateError> {
+    check_state_schema(schema)?
+    validate_against(schema, state, "state")
+}
+
+// Validate then project exactly as pinned PyJev runs state contracts.
+pub fn resolve_state(
+    schema: Option<std.json.Value>,
+    include: Option<Vec<str>>,
+    move state: std.json.Value,
+) -> Result<std.json.Value, StateError> {
+    if schema is .Some(table) {
+        validate_state(state, table)?
+    }
+    match include {
+        .Some(paths) => project_state(state, paths),
+        .None => .Ok(state),
+    }
+}
+
+
+test "state paths parse like pinned pyjev and reject malformed syntax" {
+    let .Ok(tokens) = parse_state_path("items[2].id") else {
+        assert false
+        return
+    }
+    assert tokens.len() == 3
+    assert tokens[0] is .Key(_)
+    assert tokens[1] is .Index(_)
+    assert parse_state_path("a.b.c").is_ok()
+    assert parse_state_path("[0].x").is_ok()
+    assert parse_state_path("name").is_ok()
+    assert parse_state_path("").is_err()
+    assert parse_state_path("a..b").is_err()
+    assert parse_state_path("a[]").is_err()
+    assert parse_state_path("a[-1]").is_err()
+    assert parse_state_path("a[2").is_err()
+    assert parse_state_path("a]b").is_err()
+    assert parse_state_path("tags[0][1]").is_ok()
+}
+
+test "schema subset validates and rejects unsupported keywords" {
+    let .Ok(schema) = decode_json("{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":10},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":3}},\"additionalProperties\":false}") else {
+        assert false
+        return
+    }
+    assert check_state_schema(schema).is_ok()
+    let .Ok(good) = decode_json("{\"id\":5,\"name\":\"ok\",\"tags\":[\"a\"]}") else {
+        assert false
+        return
+    }
+    assert validate_state(good, schema).is_ok()
+
+    let .Ok(missing) = decode_json("{\"name\":\"ok\"}") else {
+        assert false
+        return
+    }
+    match validate_state(missing, schema) {
+        .Err(.MissingRequired { .. }) => (),
+        _ => assert false,
+    }
+    let .Ok(extra) = decode_json("{\"id\":5,\"secret\":\"x\"}") else {
+        assert false
+        return
+    }
+    match validate_state(extra, schema) {
+        .Err(.UnexpectedProperty { .. }) => (),
+        _ => assert false,
+    }
+    let .Ok(wrong_type) = decode_json("{\"id\":\"five\"}") else {
+        assert false
+        return
+    }
+    match validate_state(wrong_type, schema) {
+        .Err(.TypeMismatch { .. }) => (),
+        _ => assert false,
+    }
+    let .Ok(too_long) = decode_json("{\"id\":5,\"name\":\"aaaaaaaaaaaaaaaaaaa\"}") else {
+        assert false
+        return
+    }
+    match validate_state(too_long, schema) {
+        .Err(.ConstraintViolated { constraint, .. }) => assert constraint == "maxLength",
+        _ => assert false,
+    }
+
+    let .Ok(ref_schema) = decode_json("{\"$$ref\":\"https://example.com/s.json\"}") else {
+        assert false
+        return
+    }
+    match check_state_schema(ref_schema) {
+        .Err(.UnsupportedKeyword { keyword }) => assert keyword == "$$ref",
+        _ => assert false,
+    }
+    let .Ok(pattern_schema) = decode_json("{\"type\":\"string\",\"pattern\":\"^a\"}") else {
+        assert false
+        return
+    }
+    assert check_state_schema(pattern_schema).is_err()
+}
+
+test "projection keeps only included paths and distinguishes missing from null" {
+    let .Ok(state) = decode_json("{\"user\":{\"name\":\"Zoe\",\"secret\":\"token\"},\"note\":null,\"items\":[{\"id\":1},{\"id\":2}]}") else {
+        assert false
+        return
+    }
+    let include: Vec<str> = []
+    include.push("user.name")
+    include.push("note")
+    include.push("items[0].id")
+    let .Ok(projected) = project_state(state, include) else {
+        assert false
+        return
+    }
+    let text = std.json.encode(projected)
+    assert text.contains("\"name\"")
+    assert text.contains("null")
+    assert !text.contains("secret")
+    assert !text.contains("token")
+    assert text.contains("\"id\":1")
+    assert !text.contains("\"id\":2")
+
+    let missing: Vec<str> = []
+    missing.push("user.absent")
+    assert project_state(state, missing).is_err()
+
+    let conflicting: Vec<str> = []
+    conflicting.push("user")
+    conflicting.push("user.name")
+    match project_state(state, conflicting) {
+        .Err(.ProjectionConflict { .. }) => (),
+        _ => assert false,
+    }
+    let sparse: Vec<str> = []
+    sparse.push("items[1].id")
+    match project_state(state, sparse) {
+        .Err(.ProjectionSparse { .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "unicode keys and nested arrays project correctly" {
+    let .Ok(state) = decode_json("{\"namé\":{\"états\":[\"a\",\"b\"]}}") else {
+        assert false
+        return
+    }
+    let include: Vec<str> = []
+    include.push("namé.états[0]")
+    include.push("namé.états[1]")
+    let .Ok(projected) = project_state(state, include) else {
+        assert false
+        return
+    }
+    let text = std.json.encode(projected)
+    assert text.contains("a")
+    assert text.contains("b")
+}
+
+test "external schema paths refuse traversal and remote references" {
+    provide { std.sys.SystemFs } {
+        assert parse_state_path("ok").is_ok()
+        match load_state_schema("fixtures", "../escape.json") {
+            .Err(.SchemaPathNotAllowed { .. }) => (),
+            _ => assert false,
+        }
+        match load_state_schema("fixtures", "https://example.com/s.json") {
+            .Err(.SchemaPathNotAllowed { .. }) => (),
+            _ => assert false,
+        }
+        match load_state_schema("fixtures", "/etc/passwd") {
+            .Err(.SchemaPathNotAllowed { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "projected state never leaks excluded fields into the encoded request" {
+    let .Ok(state) = decode_json("{\"user\":{\"name\":\"Zoe\",\"secret\":\"token\"}}") else {
+        assert false
+        return
+    }
+    let include: Vec<str> = []
+    include.push("user.name")
+    let .Ok(projected) = project_state(state, include) else {
+        assert false
+        return
+    }
+    let questions: Vec<WireQuestion> = []
+    questions.push(WireQuestion { name: "q", kind: .Noul, instructions: .None, criteria: .None })
+    let .Ok(request) = SystemOneRequest.new(.None, projected, questions, [], false) else {
+        assert false
+        return
+    }
+    let .Ok(encoded) = encode_request(request) else {
+        assert false
+        return
+    }
+    assert !encoded.contains("secret")
+    assert !encoded.contains("token")
+    assert encoded.contains("Zoe")
+}

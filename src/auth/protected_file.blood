@@ -1,0 +1,5 @@
+namespace bloodjev
+
+priv fn protected_file_store_opt_in() -> Result<(), CredentialError> {
+    .Err(.ProtectedFileUnavailable)
+}

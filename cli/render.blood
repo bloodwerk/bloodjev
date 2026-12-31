@@ -1,0 +1,383 @@
+namespace bloodjev
+fn json_validate(compiled: CompiledContract) -> str  {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("valid")
+    writer.bool(true)
+    writer.key("schema")
+    writer.u64(compiled.contract.schema)
+    writer.key("decisions")
+    writer.u64(compiled.contract.decisions.len())
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn json_compile(compiled: CompiledContract) -> str  {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("schema")
+    writer.u64(compiled.contract.schema)
+    writer.key("decisions")
+    writer.begin_array()
+    for fingerprint in compiled.fingerprints {
+        writer.begin_object()
+        writer.key("name")
+        writer.str(fingerprint.name)
+        writer.key("fingerprint")
+        writer.str(fingerprint.fingerprint)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn json_provider_info() -> str  {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("provider")
+    writer.str("fake")
+    writer.key("primitives")
+    writer.begin_array()
+    writer.str("noul")
+    writer.str("choice")
+    writer.str("score")
+    writer.end_array()
+    writer.key("max_choice_options")
+    writer.u64(255)
+    writer.key("max_score_levels")
+    writer.u64(10)
+    writer.key("providers")
+    writer.begin_array()
+    writer.begin_object()
+    writer.key("name")
+    writer.str("fake")
+    writer.key("status")
+    writer.str("implemented")
+    writer.key("offline")
+    writer.bool(true)
+    writer.key("live_verified")
+    writer.bool(false)
+    writer.key("primitives")
+    writer.begin_array()
+    writer.str("noul")
+    writer.str("choice")
+    writer.str("score")
+    writer.str("box")
+    writer.end_array()
+    writer.end_object()
+    writer.begin_object()
+    writer.key("name")
+    writer.str("fixture")
+    writer.key("status")
+    writer.str("implemented")
+    writer.key("offline")
+    writer.bool(true)
+    writer.key("live_verified")
+    writer.bool(false)
+    writer.key("primitives")
+    writer.begin_array()
+    writer.str("noul")
+    writer.str("choice")
+    writer.str("score")
+    writer.str("box")
+    writer.end_array()
+    writer.key("note")
+    writer.str("provenance-labeled local fixtures")
+    writer.end_object()
+    writer.begin_object()
+    writer.key("name")
+    writer.str("typesafe")
+    writer.key("status")
+    writer.str("blocked")
+    writer.key("offline")
+    writer.bool(false)
+    writer.key("live_verified")
+    writer.bool(false)
+    writer.key("protocol")
+    writer.str("system-one-0.2.0")
+    writer.key("reason")
+    writer.str("live transport is security-gated; see docs/security-model.md")
+    writer.end_object()
+    writer.end_array()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+fn contract_cli_error(error: ContractError) -> CliOutput {
+    match error {
+        .MalformedToml { line, column } => cli_error(2, "malformed TOML at ${line}:${column}"),
+        .MissingField { field } => cli_error(2, "missing field: ${field}"),
+        .UnknownField { field } => cli_error(2, "unknown field: ${field}"),
+        .InvalidField { field } => cli_error(2, "invalid field: ${field}"),
+        .InvalidContent { field } => cli_error(2, "invalid content: ${field}"),
+        .UnsupportedSchema { schema } => cli_error(2, "unsupported schema: ${schema}"),
+        .UnsupportedFeature { feature } => cli_error(2, "unsupported feature: ${feature}"),
+        .FingerprintEncoding => cli_error(1, "could not encode decision fingerprint"),
+    }
+}
+
+fn find_decision(contract: Contract, name: str) -> Option<DecisionContract> {
+    for decision in contract.decisions {
+        if decision.name == name {
+            return .Some(decision.clone())
+        }
+    }
+    .None
+}
+
+fn find_policy(contract: Contract, name: str) -> Option<PolicyContract> {
+    for policy in contract.policies {
+        if policy.name == name {
+            return .Some(policy.clone())
+        }
+    }
+    .None
+}
+
+fn content_to_json(content: Content) -> Result<std.json.Value, std.json.Bad> fails { std.json.Bad } {
+    let writer = std.json.Writer.new()
+    write_content(mut writer, content)?
+    let value: std.json.Value = std.json.decode(writer.finish())?
+    .Ok(value)
+}
+
+fn fake_judgment(decision: DecisionContract) -> Result<Judgment, ExecutionError> {
+    match decision.kind {
+        .Noul => {
+            let .Ok(result) = NoulResult.new(0.5) else {
+                return .Err(.InvalidFakeResult)
+            }
+            .Ok(.Noul(result))
+        },
+        .Choice => {
+            if decision.options.len() < 2 || decision.options.len() > 255 {
+                return .Err(.InvalidFakeResult)
+            }
+            let labels: Vec<str> = []
+            let probabilities: Vec<ChoiceProbability> = []
+            let probability = 1.0 / decision.options.len().to_f64()
+            for option in decision.options {
+                labels.push(option.label.clone())
+                probabilities.push(ChoiceProbability { label: option.label.clone(), value: probability })
+            }
+            let .Some(selected) = labels.get_view(0) else {
+                return .Err(.InvalidFakeResult)
+            }
+            let .Ok(result) = ChoiceResult.new(selected.to_owned(), 0.8, move probabilities, labels.view_of()) else {
+                return .Err(.InvalidFakeResult)
+            }
+            .Ok(.Choice(result))
+        },
+        .Score => {
+            if decision.levels.len() < 2 || decision.levels.len() > 10 {
+                return .Err(.InvalidFakeResult)
+            }
+            let legend: Vec<ScoreLevel> = []
+            let probabilities: Vec<ScoreProbability> = []
+            let probability = 1.0 / decision.levels.len().to_f64()
+            let expected = 0.0
+            let index: u64 = 0
+            for level in decision.levels {
+                let converted = content_to_json(level) catch {
+                    _ => return .Err(.InvalidFakeResult),
+                }
+                let .Ok(value) = converted else {
+                    return .Err(.InvalidFakeResult)
+                }
+                legend.push(ScoreLevel { index, value })
+                probabilities.push(ScoreProbability { index, value: probability })
+                expected += index.to_f64() * probability
+                index += 1
+            }
+            let .Ok(result) = ScoreResult.new(expected, 0.8, move probabilities, move legend) else {
+                return .Err(.InvalidFakeResult)
+            }
+            .Ok(.Score(result))
+        },
+        .Box => {
+            let .Ok(result) = BoxResult.new(0.25, 0.75, 0.25, 0.75, .None) else {
+                return .Err(.InvalidFakeResult)
+            }
+            .Ok(.Box(result))
+        },
+        .Bundle => .Err(.InvalidFakeResult),
+    }
+}
+
+fn json_judgment(mut writer: std.json.Writer, judgment: Judgment)  {
+    writer.begin_object()
+    match judgment {
+        .Noul(result) => {
+            writer.key("type")
+            writer.str("noul")
+            writer.key("value")
+            writer.f64(result.value)
+        },
+        .Choice(result) => {
+            writer.key("type")
+            writer.str("choice")
+            writer.key("value")
+            writer.str(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.key("probabilities")
+            writer.begin_object()
+            for probability in result.probabilities {
+                writer.key(probability.label)
+                writer.f64(probability.value)
+            }
+            writer.end_object()
+        },
+        .Score(result) => {
+            writer.key("type")
+            writer.str("score")
+            writer.key("value")
+            writer.f64(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.key("probabilities")
+            writer.begin_object()
+            for probability in result.probabilities {
+                writer.key(std.text.show(probability.index))
+                writer.f64(probability.value)
+            }
+            writer.end_object()
+        },
+        .Box(result) => {
+            writer.key("type")
+            writer.str("box")
+            writer.key("value")
+            writer.begin_object()
+            writer.key("top")
+            writer.f64(result.top)
+            writer.key("bottom")
+            writer.f64(result.bottom)
+            writer.key("left")
+            writer.f64(result.left)
+            writer.key("right")
+            writer.f64(result.right)
+            writer.end_object()
+            writer.key("confidence")
+            match result.confidence {
+                .Some(value) => writer.f64(value),
+                .None => writer.null(),
+            }
+        },
+    }
+    writer.end_object()
+}
+
+fn json_accepted(name: str, provider: str, provenance: Option<str>, judgment: Judgment, call_count: u64) -> str  {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    writer.str(name)
+    writer.key("provider")
+    writer.str(provider)
+    if provenance is .Some(value) {
+        writer.key("provenance")
+        writer.str(value)
+    }
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.key("status")
+    writer.str("accepted")
+    writer.key("result")
+    json_judgment(mut writer, judgment)
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+fn json_rejected(name: str, provider: str, provenance: Option<str>, reason: PolicyRejection, call_count: u64) -> str  {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    writer.str(name)
+    writer.key("provider")
+    writer.str(provider)
+    if provenance is .Some(value) {
+        writer.key("provenance")
+        writer.str(value)
+    }
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.key("status")
+    writer.str("rejected")
+    writer.key("reason")
+    writer.str(policy_rejection_code(reason))
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn json_ungated(name: str, provider: str, provenance: str, judgment: Judgment, call_count: u64) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    writer.str(name)
+    writer.key("provider")
+    writer.str(provider)
+    writer.key("provenance")
+    writer.str(provenance)
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.key("status")
+    writer.str("ungated")
+    writer.key("result")
+    json_judgment(mut writer, judgment)
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn json_models(provider: str, provenance: str, cards: Vec<ModelCard>) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("provider")
+    writer.str(provider)
+    writer.key("provenance")
+    writer.str(provenance)
+    writer.key("provider_calls")
+    writer.u64(0)
+    writer.key("models")
+    writer.begin_array()
+    for card in cards {
+        writer.begin_object()
+        writer.key("name")
+        writer.str(card.name)
+        writer.key("description")
+        writer.str(card.description)
+        writer.key("release_date")
+        writer.str(card.release_date)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn api_status_label(status: u64) -> str {
+    match classify_api_status(status) {
+        .Some(.Authentication) => "authentication",
+        .Some(.RateLimit) => "rate_limit",
+        .Some(.Server) => "server",
+        .Some(.ClientRequest) => "client_request",
+        .None => "unknown",
+    }
+}
+
+fn execution_cli_error(error: ExecutionError) -> CliOutput {
+    match error {
+        .UnsupportedPrimitive { primitive } => cli_error(2, "fake provider does not support ${std.text.show(primitive)}"),
+        .ChoiceLimitExceeded { maximum } => cli_error(2, "fake provider Choice limit is ${maximum}"),
+        .ScoreLimitExceeded { maximum } => cli_error(2, "fake provider Score limit is ${maximum}"),
+        .FakeFailure => cli_error(1, "fake provider failed"),
+        .ResponseKindMismatch => cli_error(1, "fake provider returned the wrong result type"),
+        .InvalidFakeResult => cli_error(1, "could not construct a valid fake result"),
+    }
+}
+
+fn policy_cli_error(error: PolicyError) -> CliOutput {
+    match error {
+        .InvalidThreshold => cli_error(2, "invalid policy threshold"),
+        .InvalidSignal => cli_error(1, "invalid judgment signal"),
+        .IncompatiblePolicy => cli_error(2, "policy is incompatible with the judgment type"),
+    }
+}

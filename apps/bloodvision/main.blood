@@ -1,0 +1,350 @@
+namespace bloodjev
+
+// BloodVision (BJ-023): multimodal inspection. One bundle request asks for
+// component category (choice), visible anomaly (noul), condition (score) and
+// localization (two box questions, one box per question per the documented
+// cardinality). The SVG report is self-contained: the image is embedded and
+// every label is escaped. Synthetic boxes are labeled as synthetic detections,
+// never presented as real model output.
+
+const BLOODVISION_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.workbench-inspect]\ntype = 'bundle'\nmodel = 'jev-preview'\n\n[decision.workbench-inspect.questions.category]\ntype = 'choice'\nquestion = 'Which component category is visible?'\n\n[decision.workbench-inspect.questions.category.options]\nconnector = 'A connector or socket'\nother = 'Something else'\nresistor = 'A resistor'\nswitch = 'A switch or button'\n\n[decision.workbench-inspect.questions.anomaly]\ntype = 'noul'\nquestion = 'Is a visible anomaly present?'\n\n[decision.workbench-inspect.questions.condition]\ntype = 'score'\nquestion = 'What is the overall condition?'\nlevels = ['good', 'worn', 'damaged']\n\n[decision.workbench-inspect.questions.locate_primary]\ntype = 'box'\nquestion = 'Locate the primary component.'\n\n[decision.workbench-inspect.questions.locate_secondary]\ntype = 'box'\nquestion = 'Locate the secondary component.'\n"
+
+fn bloodvision_case_state(case_name: str) -> Option<str> {
+    match case_name {
+        "red-component" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"workbench with one red component\"}"),
+        "two-components" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"workbench with a red component and a green strip\"}"),
+        "no-detection" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"empty workbench\"}"),
+        "edge-box" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"full-frame measurement\"}"),
+        "invalid-coordinates" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"inverted box coordinates\"}"),
+        "unsupported-media" => .Some("{\"image\":\"fixtures/demos/bloodvision/assets/scene.gif\",\"context\":\"unsupported media type\"}"),
+        "missing-file" => .Some("{\"image\":\"fixtures/demos/bloodvision/assets/missing.png\",\"context\":\"missing asset\"}"),
+        "markup" => .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"<script>alert(1)</script>\"}"),
+        _ => .None,
+    }
+}
+
+fn image_error_code(error: ImageError) -> str {
+    match error {
+        .TooLarge { .. } => "image.too_large",
+        .Malformed => "image.malformed",
+        .UnsupportedFormat { .. } => "image.unsupported_format",
+        .FormatMismatch { .. } => "image.format_mismatch",
+        .DimensionsExceeded { .. } => "image.dimensions_exceeded",
+        .InvalidBounds => "image.invalid_bounds",
+        .InvalidSize => "image.invalid_size",
+        .PathNotAllowed { .. } => "image.path_not_allowed",
+        .ReadFailed => "image.read_failed",
+    }
+}
+
+fn image_format_name(format: ImageFormat) -> str {
+    match format {
+        .Png => "png",
+        .Jpeg => "jpeg",
+    }
+}
+
+fn detection_label(case_name: str) -> str {
+    match case_name {
+        "two-components" => "synthetic fixture detections (not real model output)",
+        _ => "synthetic fixture detection (not real model output)",
+    }
+}
+
+fn bloodvision_report(case_name: str, root: str, state_text: str, evaluation: Evaluation) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let state_value: std.json.Value = std.json.decode(state_text) catch {
+        std.json.Bad { .. } => .Null,
+    }
+    let context = match value_member(state_value, "context") {
+        .Str { value: text } => text.clone(),
+        _ => "",
+    }
+    let image_path = match value_member(state_value, "image") {
+        .Str { value: text } => text.clone(),
+        _ => return .Err(.Failed { message: "image.read_failed" }),
+    }
+    let asset_path = if image_path.starts_with("fixtures/") { image_path.replace("fixtures/", "tests/fixtures/") } else { image_path.clone() }
+    let (info, bytes) = match load_image_asset(asset_path) {
+        .Ok(loaded) => loaded,
+        .Err(error) => return .Err(.Failed { message: image_error_code(error) }),
+    }
+    let .Some(category_judgment) = evaluation_find(evaluation, "category") else {
+        return .Err(.Failed { message: "missing category judgment" })
+    }
+    let .Some(anomaly_judgment) = evaluation_find(evaluation, "anomaly") else {
+        return .Err(.Failed { message: "missing anomaly judgment" })
+    }
+    let .Some(condition_judgment) = evaluation_find(evaluation, "condition") else {
+        return .Err(.Failed { message: "missing condition judgment" })
+    }
+    let anomaly = match anomaly_judgment {
+        .Noul(result) => result.value,
+        _ => return .Err(.Failed { message: "anomaly judgment is not noul" }),
+    }
+    let detected = anomaly >= 0.5
+    let boxes: Vec<OverlayBox> = []
+    if detected {
+        let .Some(primary) = evaluation_find(evaluation, "locate_primary") else {
+            return .Err(.Failed { message: "missing primary box" })
+        }
+        let .Some(secondary) = evaluation_find(evaluation, "locate_secondary") else {
+            return .Err(.Failed { message: "missing secondary box" })
+        }
+        match primary {
+            .Box(result) => {
+                let coords = WireBoxCoords { top: result.top, bottom: result.bottom, left: result.left, right: result.right }
+                let rect = match pixel_rect(coords, info.width, info.height) {
+                    .Ok(rect) => rect,
+                    .Err(error) => return .Err(.Failed { message: image_error_code(error) }),
+                }
+                boxes.push(OverlayBox { rect, label: "primary component" })
+            },
+            _ => return .Err(.Failed { message: "primary judgment is not box" }),
+        }
+        match secondary {
+            .Box(result) => {
+                let coords = WireBoxCoords { top: result.top, bottom: result.bottom, left: result.left, right: result.right }
+                let rect = match pixel_rect(coords, info.width, info.height) {
+                    .Ok(rect) => rect,
+                    .Err(error) => return .Err(.Failed { message: image_error_code(error) }),
+                }
+                boxes.push(OverlayBox { rect, label: "secondary component" })
+            },
+            _ => return .Err(.Failed { message: "secondary judgment is not box" }),
+        }
+    }
+    let base64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    let rendered = match render_overlay_svg(info.width, info.height, image_format_name(info.format), base64, boxes) {
+        .Ok(svg) => svg,
+        .Err(error) => return .Err(.Failed { message: image_error_code(error) }),
+    }
+    let svg = append_svg_caption(rendered, "context (data, never executed): ${context}", if info.height > 14 { info.height - 12 } else { 0 })
+    let detection_text = if detected {
+        detection_label(case_name)
+    } else {
+        "no detection (companion noul ${std.text.show(anomaly)} below threshold); no overlay drawn"
+    }
+    let question_lines = "questions (one request, five questions):\n  ${judgment_line("category", category_judgment)}\n  ${judgment_line("anomaly", anomaly_judgment)}\n  ${judgment_line("condition", condition_judgment)}"
+    let report = "BloodVision: multimodal inspection\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nimage: ${image_path} (${info.width}x${info.height}, aspect ratio preserved)\n${question_lines}\ndetection: ${detection_text}\nmodel: ${evaluation.model}\nusage: input_tokens=${std.text.show(evaluation.usage.input_tokens)} output_tokens=${std.text.show(evaluation.usage.output_tokens)} (${bloodvision_usage_label(root)})\n${svg}\n${demo_footer()}"
+    .Ok(report)
+}
+
+fn bloodvision_usage_label(label: str) -> str {
+    if label == DEMO_LIVE_LABEL {
+        "live runs report request counts only"
+    } else {
+        "synthetic fixture metadata"
+    }
+}
+
+priv fn run_bloodvision(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    run_bloodvision_source(case_name, .Fixtures { root: root.clone() })
+}
+
+pub fn run_bloodvision_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if case_name == "help" {
+        return .Ok(demo_help("bloodvision", "multimodal inspection with escaped self-contained SVG overlays", [
+            "red-component",
+            "two-components",
+            "no-detection",
+            "edge-box",
+            "invalid-coordinates",
+            "unsupported-media",
+            "missing-file",
+            "markup",
+        ]))
+    }
+    let state_text = match bloodvision_case_state(case_name) {
+        .Some(text) => text,
+        .None => return .Err(.UnknownCase),
+    }
+    bloodvision_run_state(case_name, move source, state_text)
+}
+
+fn bloodvision_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let label = demo_source_label(source)
+    let outcome = demo_evaluate_source(move source, BLOODVISION_CONTRACT, state_text)
+    let evaluation = match outcome {
+        .Ok((evaluation, _)) => evaluation,
+        .Err(.Failed { message }) => {
+            return .Ok("BloodVision: multimodal inspection\ncase: ${case_name}\n${demo_provenance(label, case_name, "synthetic")}\nfailure: ${message} (fails closed)\n${demo_footer()}")
+        },
+        .Err(error) => return .Err(error),
+    }
+    match bloodvision_report(case_name, label, state_text, evaluation) {
+        .Ok(report) => .Ok(report),
+        .Err(.Failed { message }) => .Ok("BloodVision: multimodal inspection\ncase: ${case_name}\n${demo_provenance(label, case_name, "synthetic")}\nfailure: ${message} (fails closed)\n${demo_footer()}"),
+        .Err(error) => .Err(error),
+    }
+}
+
+// Real input (BJ3-008): the documented state document with required string
+// fields `image` (local path) and `context`. The image is validated locally;
+// live uploads require explicit consent and are blocked while the transport
+// gate is closed.
+pub fn run_bloodvision_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+    let state_text = match app_input_json(app) {
+        .Some(text) => text,
+        .None => return .Err(.Failed { message: "input.missing" }),
+    }
+    let state_value: std.json.Value = std.json.decode(state_text) catch {
+        std.json.Bad { .. } => return .Err(.Failed { message: "input.malformed_json" }),
+    }
+    let image = match value_member(state_value, "image") {
+        .Str { value: text } => text.clone(),
+        _ => return .Err(.Failed { message: "input.missing_image" }),
+    }
+    let context = match value_member(state_value, "context") {
+        .Str { value: text } => text.clone(),
+        _ => return .Err(.Failed { message: "input.missing_context" }),
+    }
+    if image.len() > 4096 {
+        return .Err(.Failed { message: "input.field_too_large" })
+    }
+    if context.len() > 65536 {
+        return .Err(.Failed { message: "input.field_too_large" })
+    }
+    bloodvision_run_state("custom", move source, state_text)
+}
+
+test "bloodvision maps known geometry to the expected pixel rectangles" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let .Ok(report) = run_bloodvision("red-component", root) else {
+            assert false
+            return
+        }
+        assert report.contains("x=\"12\" y=\"10\" width=\"32\" height=\"22\"")
+        assert report.contains("x=\"4\" y=\"40\" width=\"56\" height=\"6\"")
+        assert report.contains("data:image/png;base64,")
+        assert report.contains("64x48, aspect ratio preserved")
+        assert report.contains("synthetic fixture detection (not real model output)")
+        assert report.contains("input_tokens=285")
+
+        let .Ok(edge) = run_bloodvision("edge-box", root) else {
+            assert false
+            return
+        }
+        assert edge.contains("x=\"0\" y=\"0\" width=\"64\" height=\"48\"")
+    }
+}
+
+test "bloodvision renders multiple boxes and no-detection without overlays" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let .Ok(two) = run_bloodvision("two-components", root) else {
+            assert false
+            return
+        }
+        assert two.contains("primary component")
+        assert two.contains("secondary component")
+        assert two.contains("synthetic fixture detections (not real model output)")
+
+        let .Ok(none) = run_bloodvision("no-detection", root) else {
+            assert false
+            return
+        }
+        assert none.contains("no detection (companion noul")
+        assert !none.contains("<rect")
+    }
+}
+
+test "bloodvision fails closed on invalid coordinates and asset problems" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let .Ok(invalid) = run_bloodvision("invalid-coordinates", root) else {
+            assert false
+            return
+        }
+        assert invalid.contains("wire.invalid_response")
+        assert invalid.contains("fails closed")
+
+        let .Ok(unsupported) = run_bloodvision("unsupported-media", root) else {
+            assert false
+            return
+        }
+        assert unsupported.contains("image.unsupported_format")
+
+        let .Ok(missing) = run_bloodvision("missing-file", root) else {
+            assert false
+            return
+        }
+        assert missing.contains("image.read_failed")
+    }
+}
+
+test "bloodvision escapes markup and never turns text into svg elements" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let .Ok(report) = run_bloodvision("markup", root) else {
+            assert false
+            return
+        }
+        assert report.contains("&lt;script&gt;")
+        assert !report.contains("<script>")
+        assert report.contains("</svg>")
+    }
+}
+
+
+test "bloodvision custom real input renders the overlay from local media" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let app = AppOptions {
+            context: .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"workbench with one red component\"}"),
+            input_text: .None,
+            model: .None,
+        }
+        let .Ok(report) = run_bloodvision_custom(.Fixtures { root }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("case: custom")
+        assert report.contains("64x48, aspect ratio preserved")
+        assert report.contains("data:image/png;base64,")
+    }
+}
+
+test "bloodvision custom real input validates media and escapes markup" {
+    provide { std.sys.SystemFs } {
+        let root = "tests/fixtures/demos/bloodvision"
+        let missing = AppOptions { context: .Some("{\"context\":\"no image\"}"), input_text: .None, model: .None }
+        match run_bloodvision_custom(.Fixtures { root: root.clone() }, missing) {
+            .Err(.Failed { message }) => assert message == "input.missing_image",
+            _ => assert false,
+        }
+        // Markup in the context stays data: it is escaped in the SVG caption.
+        let markup = AppOptions {
+            context: .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"<script>alert(1)</script>\"}"),
+            input_text: .None,
+            model: .None,
+        }
+        let .Ok(report) = run_bloodvision_custom(.Fixtures { root: root.clone() }, markup) else {
+            assert false
+            return
+        }
+        assert !report.contains("<script>")
+        assert report.contains("&lt;script&gt;")
+    }
+}
+
+test "bloodvision custom live path keeps consent and no-detection handling" {
+    provide { std.sys.SystemFs } {
+        let body = "{\"model\":\"jev-preview\",\"answers\":{\"anomaly\":{\"type\":\"noul\",\"noul\":0.1},\"category\":{\"type\":\"choice\",\"choice\":\"other\",\"confidence\":0.625,\"probabilities\":{\"connector\":0.125,\"other\":0.625,\"resistor\":0.125,\"switch\":0.125}},\"condition\":{\"type\":\"score\",\"score\":1.25,\"confidence\":0.5,\"legend\":{\"0\":\"good\",\"1\":\"worn\",\"2\":\"damaged\"},\"probabilities\":{\"0\":0.25,\"1\":0.25,\"2\":0.5}},\"locate_primary\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.6,\"left\":0.1,\"right\":0.5},\"confidence\":0.9},\"locate_secondary\":{\"type\":\"box\",\"box\":{\"top\":0.3,\"bottom\":0.7,\"left\":0.6,\"right\":0.9},\"confidence\":0.8}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Respond { status: 200, body, headers: [] })
+        let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+        let app = AppOptions {
+            context: .Some("{\"image\":\"fixtures/system_one/synthetic/workbench.png\",\"context\":\"empty workbench\"}"),
+            input_text: .None,
+            model: .None,
+        }
+        let .Ok(report) = run_bloodvision_custom(.Live { client }, app) else {
+            assert false
+            return
+        }
+        assert report.contains("provider: typesafe (live)")
+        // Below-threshold anomaly means no detection and no overlay.
+        assert report.contains("no detection (companion noul 0.1 below threshold); no overlay drawn")
+    }
+}

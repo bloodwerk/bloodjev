@@ -1,0 +1,180 @@
+namespace bloodjev
+fn python_float_text(value: f64) -> str {
+    let raw = std.json.Value.from_f64(value).encode()
+    if raw.contains("e") {
+        let exponent_at = raw.find("e") ?? raw.len()
+        let exponent = raw[exponent_at + 1..]
+        if exponent.len() == 2 {
+            return "${raw[..exponent_at]}e${exponent[..1]}0${exponent[1..]}"
+        }
+        return raw
+    }
+    if value != 0.0 && std.f64.abs(value) < PYTHON_SCIENTIFIC_THRESHOLD {
+        let negative = raw.starts_with("-")
+        let unsigned = if negative { raw[1..].clone() } else { raw.clone() }
+        let digits = unsigned[2..]
+        let leading_zeros = 0
+        while leading_zeros < digits.len() && digits[leading_zeros..leading_zeros + 1] == "0" {
+            leading_zeros += 1
+        }
+        let significant = digits[leading_zeros..]
+        let mantissa = if significant.len() == 1 {
+            significant
+        } else {
+            "${significant[..1]}.${significant[1..]}"
+        }
+        let exponent = leading_zeros + 1
+        let exponent_digits = if exponent < 10 { "0${exponent}" } else { "${exponent}" }
+        let sign = if negative { "-" } else { "" }
+        return "${sign}${mantissa}e-${exponent_digits}"
+    }
+    raw
+}
+
+fn write_content(mut writer: std.json.Writer, content: Content) fails { std.json.Bad } {
+    match content {
+        .Null => writer.null(),
+        .Bool { value } => writer.bool(value),
+        .Integer { value } => writer.i64(value),
+        .Float { value } => writer.raw(python_float_text(value))?,
+        .String { value } => writer.str(value),
+        .Array { items } => {
+            writer.begin_array()
+            for item in items {
+                write_content(mut writer, item)?
+            }
+            writer.end_array()
+        },
+        .Object { fields } => {
+            writer.begin_object()
+            for field in fields {
+                writer.key(field.key)
+                write_content(mut writer, field.value)?
+            }
+            writer.end_object()
+        },
+    }
+}
+
+fn write_decision(mut writer: std.json.Writer, decision: DecisionContract) fails { std.json.Bad } {
+    writer.begin_object()
+    match decision.kind {
+        .Noul => {
+            if decision.false_value is .Some(value) {
+                writer.key("false")
+                write_content(mut writer, value)?
+            }
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            if decision.true_value is .Some(value) {
+                writer.key("true")
+                write_content(mut writer, value)?
+            }
+            writer.key("type")
+            writer.str("noul")
+        },
+        .Choice => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("options")
+            writer.begin_object()
+            for option in decision.options {
+                writer.key(option.label)
+                write_content(mut writer, option.description)?
+            }
+            writer.end_object()
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("choice")
+        },
+        .Score => {
+            writer.key("levels")
+            writer.begin_array()
+            for level in decision.levels {
+                write_content(mut writer, level)?
+            }
+            writer.end_array()
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("score")
+        },
+        .Box => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("question")
+            write_content(mut writer, decision.question)?
+            writer.key("type")
+            writer.str("box")
+        },
+        .Bundle => {
+            if decision.model is .Some(model) {
+                writer.key("model")
+                writer.str(model)
+            }
+            writer.key("name")
+            writer.str(decision.name)
+            writer.key("questions")
+            writer.begin_object()
+            for child in decision.children {
+                writer.key(child.name)
+                write_decision(mut writer, child)?
+            }
+            writer.end_object()
+            writer.key("type")
+            writer.str("bundle")
+        },
+    }
+    writer.end_object()
+}
+
+pub fn decision_fingerprint(decision: DecisionContract, schema: u64) -> Result<str, ContractError> {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    write_decision(mut writer, decision) catch {
+        _ => return .Err(.FingerprintEncoding),
+    }
+    writer.key("schema")
+    writer.u64(schema)
+    writer.end_object()
+    let canonical = writer.finish()
+    .Ok(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical))))
+}
+
+pub fn compile_contract(text: str) -> Result<CompiledContract, ContractError> {
+    let contract = parse_contract(text)?
+    let fingerprints: Vec<DecisionFingerprint> = []
+    for decision in contract.decisions {
+        fingerprints.push(DecisionFingerprint {
+            name: decision.name.clone(),
+            fingerprint: decision_fingerprint(decision, contract.schema)?,
+        })
+    }
+    std.sort.sort_by_key(mut contract.providers, |provider| -> str { provider.name.clone() })
+    std.sort.sort_by_key(mut contract.policies, |policy| -> str { policy.name.clone() })
+    std.sort.sort_by_key(mut contract.decisions, |decision| -> str { decision.name.clone() })
+    std.sort.sort_by_key(mut fingerprints, |fingerprint| -> str { fingerprint.name.clone() })
+    .Ok(CompiledContract { contract, fingerprints })
+}

@@ -8,15 +8,15 @@ explicit boundaries.
 
 ```text
 Blood application / CLI / showcase demo
-  -> typed contract + state validation (state.blood)
-  -> capability and authority preflight (engine.blood check_capabilities)
-  -> decision engine (engine.blood build_request -> one wire request)
-  -> System One request encoder (system_one.blood)
-  -> injected transport (transport.blood: fixture files OR gated HTTPS)
-  -> response decoder + typed normalization (system_one.blood -> results.blood)
-  -> deterministic policy evaluation (policy.blood)
+  -> typed contract + state validation (src/contracts + src/state modules)
+  -> capability and authority preflight (src/engine.blood check_capabilities)
+  -> decision engine (src/engine.blood build_request -> one wire request)
+  -> System One request encoder (src/protocol/system_one/encode.blood)
+  -> injected transport (src/transport.blood: fixture files OR gated HTTPS)
+  -> response decoder + typed normalization (src/protocol/system_one/decode.blood + normalize.blood -> src/results.blood)
+  -> deterministic policy evaluation (src/policy.blood)
   -> accepted judgment OR rejection OR typed error
-  -> optional redacted evidence recording (recording.blood)
+  -> optional redacted evidence recording (src/evidence modules)
   -> exhaustive application dispatch (demo modules)
 ```
 
@@ -24,19 +24,19 @@ Blood application / CLI / showcase demo
 
 | Module | Responsibility |
 |---|---|
-| `system_one.blood` | pure wire DTOs, request encode/decode, error envelopes, canonical identities, model discovery decode |
-| `transport.blood` | bounded transport boundary, validated endpoints, scripted transport with redacted capture, gated live adapter |
-| `fixture_provider.blood` | provenance manifests, bounded path-safe loading, identity-matched fixture lookup |
-| `state.blood` | bounded JSON Schema subset, PyJev-compatible `state_include` projection, bounded external schema loading |
-| `recording.blood` | versioned JSONL evidence, deterministic record ids, offline replay, linked policy reevaluation |
-| `contracts.blood` | TOML contract compiler, PyJev-compatible fingerprints (Noul/Choice/Score/Box/Bundle) |
-| `results.blood` | typed results with strict distribution validation |
-| `policy.blood` | inclusive policies, atomic bundle disposition with per-child diagnostics |
-| `engine.blood` | capability preflight, wire evaluation, named judgments, request construction |
-| `providers.blood` | legacy fake provider (unchanged semantics) |
-| `cli.blood` | additive CLI, machine JSON, exit codes 0/1/2/3, live-adapter wiring |
-| `image.blood` | image validation, box-to-pixel mapping, escaped self-contained SVG |
-| `demo*.blood` | eight showcase demos plus shared demo helpers |
+| `src/protocol/system_one/` | pure wire DTOs, request encode/decode, error envelopes, canonical identities, model discovery decode and typed normalization |
+| `src/transport.blood` | bounded transport boundary, validated endpoints, scripted transport with redacted capture, gated live adapter |
+| `src/fixture_provider.blood` | provenance manifests, bounded path-safe loading, identity-matched fixture lookup |
+| `src/state/` | bounded JSON Schema subset, PyJev-compatible `state_include` projection, bounded external schema loading |
+| `src/evidence/` | versioned JSONL evidence, deterministic record ids, bounded persistence, offline replay, linked policy reevaluation |
+| `src/contracts/` | TOML contract types and parser, PyJev-compatible fingerprints (Noul/Choice/Score/Box/Bundle) |
+| `src/results.blood` | typed results with strict distribution validation |
+| `src/policy.blood` | inclusive policies, atomic bundle disposition with per-child diagnostics |
+| `src/engine.blood` | capability preflight, wire evaluation, named judgments, request construction |
+| `src/providers.blood` | legacy fake provider (unchanged semantics) |
+| `cli/` | request types and parsing, machine JSON rendering, command dispatch, bounded input/output and the `cli/main.blood` entry point |
+| `src/image.blood` | image validation, box-to-pixel mapping, escaped self-contained SVG |
+| `apps/*/main.blood` | eight showcase demos; shared helpers are in `src/demo.blood` |
 | `lib.blood` | public API surface documentation |
 
 ## Execution invariants

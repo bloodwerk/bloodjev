@@ -1,0 +1,2 @@
+contract: decision.answer (noul; model contract-model; policy minimum 0.6)
+state: "ctx"

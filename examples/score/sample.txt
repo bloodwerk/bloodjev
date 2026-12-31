@@ -1,0 +1,4 @@
+question: How severe is the incident?
+context: Checkout is down.
+levels: minor, major
+policy: confidence 0.9

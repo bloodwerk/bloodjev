@@ -1,0 +1,75 @@
+namespace bloodjev
+
+fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match request.action {
+        .ProviderInfo => {
+            let json = json_provider_info()
+            CliOutput { exit_code: 0, stdout: json, stderr: "" }
+        },
+        .Validate => match compile_contract(inputs.primary) {
+            .Err(error) => contract_cli_error(error),
+            .Ok(compiled) => {
+                let json = json_validate(compiled)
+                CliOutput { exit_code: 0, stdout: json, stderr: "" }
+            },
+        },
+        .Compile => match compile_contract(inputs.primary) {
+            .Err(error) => contract_cli_error(error),
+            .Ok(compiled) => {
+                let json = json_compile(compiled)
+                CliOutput { exit_code: 0, stdout: json, stderr: "" }
+            },
+        },
+        .Decide => run_decide_command(request, inputs),
+        .Replay => run_replay_command(inputs),
+        .Demo => run_demo_command(request),
+        .DemoList => {
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("demos")
+            writer.begin_array()
+            writer.str("bloodguard")
+            writer.str("bloodrouter")
+            writer.str("bloodvision")
+            writer.str("bloodui")
+            writer.str("bloodaudit")
+            writer.str("bloodsearch")
+            writer.str("bloodsentinel")
+            writer.str("bloodreplay")
+            writer.end_array()
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .DemoRun => {
+            let legacy = request.clone()
+            legacy.path = request.item_name.clone()
+            run_demo_command(legacy)
+        },
+        .Help => CliOutput { exit_code: 0, stdout: cli_help_text(), stderr: "" },
+        .Init => run_init_command(request),
+        .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout => run_auth_command(request),
+        .ConfigShow | .ConfigPath => run_config_command(request),
+        .ProfileList | .ProfileCreate | .ProfileUse | .ProfileRemove => run_profile_command(request),
+        .Doctor => run_doctor_command(request),
+        .ModelsList => run_models_command(request),
+        .Ask => run_ask_command(request, inputs),
+        .Classify => run_classify_command(request, inputs),
+        .Score => run_score_command(request, inputs),
+        .Locate => run_locate_command(request, inputs),
+    }
+}
+
+priv fn run_cli(args: [str], input: str) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Ok(request) = parse_cli(args) else {
+        return cli_error(2, CLI_USAGE)
+    }
+    let inputs = CliInputs { primary: input.clone(), primary_path: .None, state_text: .None, contract_text: .None }
+    run_request(request, inputs)
+}
+
+pub fn run_cli_inputs(args: [str], inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Ok(request) = parse_cli(args) else {
+        return cli_error(2, CLI_USAGE)
+    }
+    run_request(request, inputs)
+}

@@ -1,0 +1,984 @@
+namespace bloodjev
+
+// Public high-level SDK facade (BJ3-006) over the existing engine. The facade
+// types, errors and operations are the public SDK surface; the quick commands
+// (BJ3-007) and the SDK examples (BJ3-008) are the in-tree consumers, and the
+// live paths fail closed behind the BJ-017 gate. Every
+// primitive builds the same validated `DecisionContract` specifications the
+// contract path compiles, then shares `build_request`, encoding, state
+// validation, capability checks, normalization, policy and evidence handling.
+// There are no parallel codecs and no invented defaults: a judgment returned
+// without a policy is `Ungated` (application authority required), and only a
+// policy pass yields `Accepted`. Discovery is explicit (`models`) and never
+// runs during evaluation. Profile-bound clients stay fail-closed behind the
+// BJ-017 gate and perform zero network calls until activation is approved.
+
+// How long an explicit discovery result stays usable (identity-bound).
+const MODEL_CACHE_TTL_NS: u64 = 300000000000
+
+// The facade's single question name for the simple primitives.
+const CLIENT_QUESTION_NAME: str = "result"
+
+// Documented static capability metadata for the System One surface; model
+// catalogs carry no capability fields, so unknown capabilities are never
+// inferred from them and no cache can authorize an unsupported feature.
+priv fn client_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        box: true,
+        max_choice_options: 255,
+        max_score_levels: 32,
+    }
+}
+
+pub enum ClientError {
+    Config(ProfileError),
+    CredentialUnavailable { reason: str },
+    SecurityGate { reason: str },
+    InvalidInput { reason: str },
+    UnsupportedCapability { reason: str },
+    Transport(TransportFailure),
+    Api { status: u64, detail: str },
+    Wire(WireError),
+    Policy(PolicyError),
+}
+
+// Stable machine-readable codes; values never appear in these codes.
+pub fn client_error_code(error: ClientError) -> str {
+    match error {
+        .Config(_) => "config.invalid",
+        .CredentialUnavailable { .. } => "credential.unavailable",
+        .SecurityGate { .. } => "security.gate_closed",
+        .InvalidInput { reason } => "input.invalid_${reason}",
+        .UnsupportedCapability { reason } => "capability.unsupported_${reason}",
+        .Transport(failure) => evaluation_error_code(.Transport(failure.clone())),
+        .Api { status, .. } => "api.http_${status}",
+        .Wire(_) => "wire.invalid_response",
+        .Policy(_) => "policy.invalid",
+    }
+}
+
+// A primitive judgment with its authority disposition kept explicit.
+pub enum ClientOutcome {
+    // No policy was supplied: the judgment is informational and the
+    // application owns any authorization decision.
+    Ungated(Judgment),
+    // A supplied policy accepted the judgment.
+    Accepted(Judgment),
+    // A supplied policy rejected the judgment; reasons are stable.
+    Rejected(PolicyRejection),
+}
+
+// Box answers add the documented no-detection result: the pinned API schema
+// has no no-detection encoding, so a response whose answers omit the box
+// question entirely (including an empty answers object) reports `NoDetection`
+// instead of guessing coordinates. A present but invalid box remains a
+// malformed-wire failure.
+@derive(Copy)
+pub enum ClientBoxOutcome {
+    Ungated(BoxResult),
+    Accepted(BoxResult),
+    Rejected(PolicyRejection),
+    NoDetection,
+}
+
+pub struct EvalOptions {
+    pub model: Option<str>
+    pub policy: Option<PolicyContract>
+}
+
+pub struct ModelCatalog {
+    pub models: Vec<ModelCard>
+    pub capabilities: ProviderCapabilities
+}
+
+pub struct ClientModelCache {
+    cards: Vec<ModelCard>
+    fetched_at_ns: u64
+    identity: str
+}
+
+pub enum ClientBinding {
+    Offline,
+    Profile { name: str, origin: str, model: Option<str> },
+}
+
+pub struct JevClient {
+    transport: Transport,
+    binding: ClientBinding,
+    cache: ClientModelCache,
+}
+
+priv fn empty_cache() -> ClientModelCache {
+    ClientModelCache { cards: [], fetched_at_ns: 0, identity: "" }
+}
+
+priv fn empty_overrides() -> ProfileOverrides {
+    ProfileOverrides { provider: .None, base_url: .None, model: .None, timeout_ms: .None }
+}
+
+// Offline client over an injected transport. No credential resolution and no
+// network outside the injected transport; a live transport variant keeps its
+// security gate and stays unavailable.
+pub fn JevClient.with_transport(move transport: Transport) -> JevClient {
+    JevClient { transport, binding: .Offline, cache: empty_cache() }
+}
+
+// Validates the named profile now; no network and no credential read happens
+// here or in any later operation while the BJ-017 gate is closed.
+pub fn JevClient.from_profile(profile_name: str, model_override: Option<str>) -> Result<JevClient, ClientError> needs { std.sys.Env, std.sys.Fs } {
+    let config = match load_user_profile_config() {
+        .Ok(config) => config,
+        .Err(error) => return .Err(.Config(error)),
+    }
+    let explicit = empty_overrides()
+    explicit.model = model_override.clone()
+    let resolved = match resolve_profile(config, .Some(profile_name.clone()), .None, explicit, empty_overrides()) {
+        .Ok(resolved) => resolved,
+        .Err(error) => return .Err(.Config(error)),
+    }
+    .Ok(JevClient {
+        transport: .Typesafe(TypesafeTransport { security_gate_passed: false }),
+        binding: .Profile { name: profile_name.clone(), origin: resolved.base_url.clone(), model: resolved.model },
+        cache: empty_cache(),
+    })
+}
+
+priv fn profile_identity(binding: ClientBinding) -> str {
+    match binding {
+        .Offline => "offline",
+        .Profile { name, origin, model } => {
+            let model_part = model ?? ""
+            "${origin}|${name}|${model_part}"
+        },
+    }
+}
+
+// Model selection: explicit override > contract model > profile default. The
+// existing contract semantics let an explicit model override silently, so the
+// facade preserves that rule rather than inventing a conflict policy.
+priv fn select_model(binding: ClientBinding, explicit: Option<str>, contract_model: Option<str>) -> Option<str> {
+    match explicit {
+        .Some(value) => .Some(value.clone()),
+        .None => match contract_model {
+            .Some(value) => .Some(value.clone()),
+            .None => match binding {
+                .Profile { model, .. } => model.clone(),
+                .Offline => .None,
+            },
+        },
+    }
+}
+
+priv fn api_client_error(status: u64, detail: str) -> ClientError {
+    .Api { status, detail: detail.clone() }
+}
+
+priv fn client_send(mut client: JevClient, move request: TransportRequest) -> Result<TransportResponse, ClientError> {
+    let (updated, outcome) = transport_send(client.transport.clone(), request)
+    client.transport = updated
+    match outcome {
+        .Response(response) => {
+            if response.status != 200 {
+                let detail = match decode_api_error(response.status, response.body) {
+                    .Ok(api_error) => api_error.detail_text.clone(),
+                    .Err(_) => "",
+                }
+                .Err(api_client_error(response.status, detail))
+            } else {
+                .Ok(response)
+            }
+        },
+        .Failed(failure) => .Err(.Transport(failure)),
+    }
+}
+
+priv fn client_execute(mut client: JevClient, move decision: DecisionContract, move state: std.json.Value, explicit_model: Option<str>, move assets: Vec<WireAsset>) -> Result<Evaluation, ClientError> {
+    match client.binding {
+        .Profile { .. } => {
+            // Fail closed before any transport, request or credential work.
+            .Err(.SecurityGate { reason: "live transport is not activated in 0.3.0" })
+        },
+        .Offline => {
+            let model = select_model(client.binding, explicit_model, decision.model)
+            let request = match build_request(move decision, move state, model) {
+                .Ok(request) => request,
+                .Err(error) => return .Err(.Wire(error)),
+            }
+            let wired = match SystemOneRequest.new(request.model, request.state, request.questions, move assets, false) {
+                .Ok(wired) => wired,
+                .Err(error) => return .Err(.Wire(error)),
+            }
+            let body = match encode_request(wired) {
+                .Ok(body) => body,
+                .Err(error) => return .Err(.Wire(error)),
+            }
+            let endpoint = match TransportEndpoint.new("https://api.typesafe.ai", "/v1/systemone") {
+                .Ok(endpoint) => endpoint,
+                .Err(failure) => return .Err(.Transport(failure)),
+            }
+            let headers = system_one_headers(wired)
+            let transport_request = match TransportRequest.new(.Post, endpoint, headers, body, 60000, 1048576) {
+                .Ok(request) => request,
+                .Err(failure) => return .Err(.Transport(failure)),
+            }
+            let response = client_send(mut client, move transport_request)?
+            match evaluate_wire(wired, response.body, "bloodjev/sdk", 1) {
+                .Ok(evaluation) => .Ok(evaluation),
+                .Err(error) => return .Err(evaluation_client_error(error)),
+            }
+        },
+    }
+}
+
+priv fn evaluation_client_error(error: EvaluationError) -> ClientError {
+    match error {
+        .Transport(failure) => .Transport(failure.clone()),
+        .Api { status, detail } => .Api { status, detail: detail.clone() },
+        .Wire(wire) => .Wire(wire.clone()),
+        .Normalization(_) => .Wire(.MalformedJson),
+        .Fixture(_) => .InvalidInput { reason: "fixture" },
+    }
+}
+
+priv fn judgment_outcome(move judgment: Judgment, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+    match policy {
+        .None => .Ok(.Ungated(judgment)),
+        .Some(active_policy) => {
+            match apply_policy(active_policy, judgment) {
+                .Ok(.Accepted(accepted)) => .Ok(.Accepted(accepted)),
+                .Ok(.Rejected(reason)) => .Ok(.Rejected(reason)),
+                .Err(error) => .Err(.Policy(error)),
+            }
+        },
+    }
+}
+
+priv fn named_judgment(evaluation: Evaluation, name: str, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+    let .Some(judgment) = evaluation_find(evaluation, name) else {
+        return .Err(.Wire(.MissingResult { question: name.clone() }))
+    }
+    judgment_outcome(move judgment, policy)
+}
+
+priv fn validated_question(question: str) -> Result<Content, ClientError> {
+    if question.trim().is_empty() {
+        return .Err(.InvalidInput { reason: "empty-question" })
+    }
+    .Ok(.String { value: question.clone() })
+}
+
+priv fn text_state(context: str) -> std.json.Value {
+    .Str { value: context.clone() }
+}
+
+priv fn primitive_decision(kind: PrimitiveKind, question: str, move options: Vec<ChoiceOption>, move levels: Vec<Content>) -> Result<DecisionContract, ClientError> {
+    let content = validated_question(question)?
+    .Ok(DecisionContract {
+        name: CLIENT_QUESTION_NAME,
+        kind,
+        question: content,
+        true_value: .None,
+        false_value: .None,
+        options,
+        levels,
+        model: .None,
+        provider: .None,
+        policy: .None,
+        children: [],
+        state_schema: .None,
+        state_include: .None,
+    })
+}
+
+pub fn JevClient.noul(mut client: JevClient, question: str, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+    let decision = primitive_decision(.Noul, question, [], [])?
+    let evaluation = client_execute(mut client, move decision, text_state(context), model, [])?
+    named_judgment(evaluation, CLIENT_QUESTION_NAME, policy)
+}
+
+pub fn JevClient.choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+    if choices.len() < 2 {
+        return .Err(.InvalidInput { reason: "choice-domain" })
+    }
+    if choices.len() > 255 {
+        return .Err(.UnsupportedCapability { reason: "choice-options" })
+    }
+    let options: Vec<ChoiceOption> = []
+    for label in move choices {
+        if label.trim().is_empty() {
+            return .Err(.InvalidInput { reason: "empty-choice" })
+        }
+        for existing in options {
+            if existing.label == label {
+                return .Err(.InvalidInput { reason: "duplicate-choice" })
+            }
+        }
+        options.push(ChoiceOption { label: label.clone(), description: .String { value: label } })
+    }
+    std.sort.sort_by_key(mut options, |option| -> str { option.label.clone() })
+    let decision = primitive_decision(.Choice, question, move options, [])?
+    let evaluation = client_execute(mut client, move decision, text_state(context), model, [])?
+    named_judgment(evaluation, CLIENT_QUESTION_NAME, policy)
+}
+
+pub fn JevClient.score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+    if levels.is_empty() {
+        return .Err(.InvalidInput { reason: "score-levels" })
+    }
+    let entries: Vec<Content> = []
+    for level in move levels {
+        if level.trim().is_empty() {
+            return .Err(.InvalidInput { reason: "empty-score-level" })
+        }
+        for existing in entries {
+            if existing is .String { value } {
+                if value == level {
+                    return .Err(.InvalidInput { reason: "duplicate-score-level" })
+                }
+            }
+        }
+        entries.push(.String { value: level })
+    }
+    let decision = primitive_decision(.Score, question, [], move entries)?
+    let evaluation = client_execute(mut client, move decision, text_state(context), model, [])?
+    named_judgment(evaluation, CLIENT_QUESTION_NAME, policy)
+}
+
+// The image asset is validated before any request is built.
+pub fn JevClient.box(mut client: JevClient, question: str, asset_name: str, asset_format: str, asset_data: [u8], context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientBoxOutcome, ClientError> {
+    if asset_name.trim().is_empty() {
+        return .Err(.InvalidInput { reason: "asset-name" })
+    }
+    let info = match inspect_image(asset_format, asset_data) {
+        .Ok(info) => info,
+        .Err(_) => return .Err(.InvalidInput { reason: "image" }),
+    }
+    let _ = info
+    let decision = primitive_decision(.Box, question, [], [])?
+    let assets: Vec<WireAsset> = []
+    assets.push(WireAsset {
+        name: asset_name.clone(),
+        format: asset_format.clone(),
+        data_base64: std.enc.base64_str(asset_data, std.enc.Base64.Standard),
+    })
+    let evaluation = match client_execute(mut client, move decision, text_state(context), model, move assets) {
+        .Ok(evaluation) => evaluation,
+        .Err(.Wire(.MissingResult { .. })) => return .Ok(.NoDetection),
+        .Err(.Wire(.MissingField { field })) if field == "answers" => return .Ok(.NoDetection),
+        .Err(.Wire(.InvalidField { field })) if field == "answers" => return .Ok(.NoDetection),
+        .Err(error) => return .Err(error),
+    }
+    let .Some(judgment) = evaluation_find(evaluation, CLIENT_QUESTION_NAME) else {
+        return .Ok(.NoDetection)
+    }
+    let .Box(result) = judgment else {
+        return .Err(.Wire(.MalformedJson))
+    }
+    match policy {
+        .None => .Ok(.Ungated(result)),
+        .Some(active_policy) => {
+            match apply_policy(active_policy, .Box(result)) {
+                .Ok(.Accepted(accepted)) => {
+                    let .Box(accepted_box) = accepted else {
+                        return .Err(.Wire(.MalformedJson))
+                    }
+                    .Ok(.Accepted(accepted_box))
+                },
+                .Ok(.Rejected(reason)) => .Ok(.Rejected(reason)),
+                .Err(error) => .Err(.Policy(error)),
+            }
+        },
+    }
+}
+
+priv fn client_find_decision(contract: Contract, name: str) -> Option<DecisionContract> {
+    for decision in contract.decisions {
+        if decision.name == name {
+            return .Some(decision.clone())
+        }
+    }
+    .None
+}
+
+priv fn policy_bindings(contract: Contract, bundle: DecisionContract) -> Result<Vec<PolicyBinding>, ClientError> {
+    let bindings: Vec<PolicyBinding> = []
+    match bundle.policy {
+        .Some(policy_name) => {
+            let resolved: Option<PolicyContract> = .None
+            for policy in contract.policies {
+                if policy.name == policy_name {
+                    resolved = .Some(policy.clone())
+                }
+            }
+            let .Some(policy) = resolved else {
+                return .Err(.InvalidInput { reason: "unknown-policy" })
+            }
+            for child in bundle.children {
+                bindings.push(PolicyBinding { name: child.name.clone(), policy: policy.clone() })
+            }
+        },
+        .None => (),
+    }
+    .Ok(bindings)
+}
+
+// Evaluates one named decision from a compiled contract through the shared
+// request path. The outcome keeps ungated, accepted and rejected judgments
+// distinct so application authority stays with the application.
+pub fn JevClient.evaluate(mut client: JevClient, contract: Contract, decision_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<ClientOutcome, ClientError> {
+    let .Some(decision) = client_find_decision(contract, decision_name) else {
+        return .Err(.InvalidInput { reason: "unknown-decision" })
+    }
+    // Contract semantics: BloodJev never substitutes a different model. When
+    // the decision and the caller both supply one, they must agree exactly.
+    match model_selection_matches(decision.model, options.model) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidInput { reason: "model-conflict" }),
+    }
+    if decision.kind is .Bundle {
+        return .Err(.InvalidInput { reason: "bundle-decision" })
+    }
+    let policy: Option<PolicyContract> = match options.policy {
+        .Some(policy) => .Some(policy),
+        .None => match decision.policy {
+            .Some(policy_name) => {
+                let resolved: Option<PolicyContract> = .None
+                for policy in contract.policies {
+                    if policy.name == policy_name {
+                        resolved = .Some(policy.clone())
+                    }
+                }
+                match resolved {
+                    .Some(policy) => .Some(policy),
+                    .None => return .Err(.InvalidInput { reason: "unknown-policy" }),
+                }
+            },
+            .None => .None,
+        },
+    }
+    let evaluation = client_execute(mut client, move decision, move state, options.model, [])?
+    named_judgment(evaluation, decision_name, policy)
+}
+
+// Evaluates a compiled bundle as one request with atomic policy semantics:
+// any rejected child rejects the whole bundle, and rejection diagnostics
+// never carry judgment values.
+pub fn JevClient.evaluate_bundle(mut client: JevClient, contract: Contract, bundle_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<BundleDisposition, ClientError> {
+    let .Some(bundle) = client_find_decision(contract, bundle_name) else {
+        return .Err(.InvalidInput { reason: "unknown-decision" })
+    }
+    match model_selection_matches(bundle.model, options.model) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidInput { reason: "model-conflict" }),
+    }
+    if !(bundle.kind is .Bundle) {
+        return .Err(.InvalidInput { reason: "not-a-bundle" })
+    }
+    let bindings = policy_bindings(contract, bundle)?
+    let evaluation = client_execute(mut client, move bundle, move state, options.model, [])?
+    match evaluate_bundle_policy(evaluation.judgments, bindings) {
+        .Ok(disposition) => .Ok(disposition),
+        .Err(error) => .Err(.Policy(error)),
+    }
+}
+
+// Explicit discovery: one GET /v1/models through the client's transport,
+// cached for MODEL_CACHE_TTL_NS against the client's origin/profile/model
+// identity. Evaluation never calls this implicitly.
+pub fn JevClient.models(mut client: JevClient) -> Result<ModelCatalog, ClientError> needs { std.sys.Clock } {
+    match client.binding {
+        .Profile { .. } => {
+            .Err(.SecurityGate { reason: "live transport is not activated in 0.3.0" })
+        },
+        .Offline => {
+            let identity = profile_identity(client.binding)
+            let now = std.sys.Clock.now()
+            if client.cache.identity == identity && !client.cache.cards.is_empty() && now - client.cache.fetched_at_ns < MODEL_CACHE_TTL_NS {
+                return .Ok(ModelCatalog { models: client.cache.cards.clone(), capabilities: client_capabilities() })
+            }
+            let request = match typesafe_models_request() {
+                .Ok(request) => request,
+                .Err(failure) => return .Err(.Transport(failure)),
+            }
+            let response = client_send(mut client, move request)?
+            let cards = match decode_models_response(response.body) {
+                .Ok(cards) => cards,
+                .Err(error) => return .Err(.Wire(error)),
+            }
+            client.cache.cards = cards.clone()
+            client.cache.fetched_at_ns = now
+            client.cache.identity = identity
+            .Ok(ModelCatalog { models: cards, capabilities: client_capabilities() })
+        },
+    }
+}
+const SDK_NOUL_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+const SDK_CHOICE_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"choice\",\"choice\":\"low\",\"confidence\":0.8,\"probabilities\":{\"low\":0.8,\"high\":0.2}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+const SDK_SCORE_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.3,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+const SDK_BOX_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.66,\"left\":0.19,\"right\":0.68},\"confidence\":0.8}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+const SDK_MODELS_BODY: str = "{\"models\":[{\"name\":\"jev-preview\",\"description\":\"Preview model\",\"release_date\":\"2026-01-01\"}]}"
+const SDK_CANARY: str = "sdk-canary-secret"
+
+priv fn scripted_client(move steps: Vec<ScriptedStep>) -> JevClient {
+    JevClient.with_transport(Transport.Scripted(ScriptedTransport.new(steps)))
+}
+
+priv fn respond(status: u64, body: str) -> ScriptedStep {
+    .Respond { status, body: body.clone(), headers: [] }
+}
+
+priv fn contract_body(contract_text: str, decision_name: str, state: std.json.Value, model: Option<str>) -> Option<str> {
+    let .Ok(compiled) = compile_contract(contract_text) else {
+        return .None
+    }
+    let .Some(decision) = client_find_decision(compiled.contract, decision_name) else {
+        return .None
+    }
+    let .Ok(request) = build_request(move decision, state.clone(), model.clone()) else {
+        return .None
+    }
+    match encode_request(request) {
+        .Ok(body) => .Some(body),
+        .Err(_) => .None,
+    }
+}
+
+test "sdk noul matches the contract request path" {
+    let text = "[decision.result]\ntype = 'noul'\nquestion = 'Is this a billing issue?'\n"
+    let state: std.json.Value = .Str { value: "My invoice is wrong." }
+    let .Some(expected) = contract_body(text, "result", state, .None) else {
+        assert false
+        return
+    }
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Is this a billing issue?", "My invoice is wrong.", .None, .None)
+    match outcome {
+        .Ok(.Ungated(judgment)) => {
+            let .Noul(result) = judgment else {
+                assert false
+                return
+            }
+            assert result.value == 0.9
+        },
+        _ => assert false,
+    }
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 1
+        assert scripted.captured.len() == 1
+        let captured = scripted.captured[0]
+        assert captured.body == expected
+        assert !captured.body.contains(SDK_CANARY)
+        assert !captured.body.contains("Authorization")
+        for header in captured.headers {
+            assert std.text.ascii_lower_str(header.name) != "authorization"
+        }
+    } else {
+        assert false
+    }
+}
+
+test "sdk choice validates the domain and matches the contract request path" {
+    let client = scripted_client([])
+    assert JevClient.choice(mut client, "Pick one?", ["only"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "choice-domain" })
+    assert JevClient.choice(mut client, "Pick one?", ["a", "a"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "duplicate-choice" })
+    assert JevClient.choice(mut client, "Pick one?", ["a", ""], "ctx", .None, .None) is .Err(.InvalidInput { reason: "empty-choice" })
+
+    let text = "[decision.result]\ntype = 'choice'\nquestion = 'Pick one?'\n\n[decision.result.options]\nlow = 'low'\nhigh = 'high'\n"
+    let state: std.json.Value = .Str { value: "ctx" }
+    let .Some(expected) = contract_body(text, "result", state, .None) else {
+        assert false
+        return
+    }
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_CHOICE_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.choice(mut client, "Pick one?", ["low", "high"], "ctx", .None, .None)
+    match outcome {
+        .Ok(.Ungated(judgment)) => {
+            let .Choice(result) = judgment else {
+                assert false
+                return
+            }
+            assert result.value == "low"
+        },
+        _ => assert false,
+    }
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 1
+        let captured = scripted.captured[0]
+        assert captured.body == expected
+    } else {
+        assert false
+    }
+}
+
+test "sdk score validates level bounds and matches the contract request path" {
+    let client = scripted_client([])
+    assert JevClient.score(mut client, "Score it?", [], "ctx", .None, .None) is .Err(.InvalidInput { reason: "score-levels" })
+    assert JevClient.score(mut client, "Score it?", ["a", "a"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "duplicate-score-level" })
+
+    let text = "[decision.result]\ntype = 'score'\nquestion = 'Score it?'\nlevels = ['minor', 'major']\n"
+    let state: std.json.Value = .Str { value: "ctx" }
+    let .Some(expected) = contract_body(text, "result", state, .None) else {
+        assert false
+        return
+    }
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_SCORE_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.score(mut client, "Score it?", ["minor", "major"], "ctx", .None, .None)
+    match outcome {
+        .Ok(.Ungated(judgment)) => {
+            let .Score(result) = judgment else {
+                assert false
+                return
+            }
+            assert result.value == 0.3
+        },
+        _ => assert false,
+    }
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 1
+        let captured = scripted.captured[0]
+        assert captured.body == expected
+    } else {
+        assert false
+    }
+}
+
+priv fn tiny_png() -> Vec<u8> {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg==", std.enc.Base64.Standard) ?? []
+}
+
+test "sdk box validates the asset and reports no detection" {
+    let client = scripted_client([])
+    let bad = JevClient.box(mut client, "Locate it?", "photo", "png", b"not-an-image", "ctx", .None, .None)
+    assert bad is .Err(.InvalidInput { reason: "image" })
+
+    let png = tiny_png()
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_BOX_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.box(mut client, "Locate it?", "photo", "png", png.view_of(), "ctx", .None, .None)
+    match outcome {
+        .Ok(.Ungated(result)) => assert result.confidence is .Some(_),
+        _ => assert false,
+    }
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 1
+        let captured = scripted.captured[0]
+        assert captured.body.contains("\"type\":\"box\"")
+        assert captured.body.contains("data_base64")
+    } else {
+        assert false
+    }
+
+    // A response that omits the box answer is the documented no-detection
+    // result, not an error and never invented coordinates.
+    let empty = "{\"model\":\"m\",\"answers\":{},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, empty))
+    let client = scripted_client(steps)
+    let outcome = JevClient.box(mut client, "Locate it?", "photo", "png", png.view_of(), "ctx", .None, .None)
+    assert outcome is .Ok(.NoDetection)
+}
+
+test "sdk distinguishes ungated, accepted and rejected judgments" {
+    let accepting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let rejecting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.95 }
+
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Is this safe?", "ctx", .None, .Some(accepting))
+    assert outcome is .Ok(.Accepted(_))
+
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Is this safe?", "ctx", .None, .Some(rejecting))
+    match outcome {
+        .Ok(.Rejected(.ProbabilityBelowMinimum)) => (),
+        _ => assert false,
+    }
+
+    // The same policy through the contract path keeps the same disposition.
+    let text = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'noul'\nquestion = 'Is this safe?'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.95\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, "{\"model\":\"m\",\"answers\":{\"triage\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"))
+    let client = scripted_client(steps)
+    let state: std.json.Value = .Str { value: "ctx" }
+    let outcome = JevClient.evaluate(mut client, compiled.contract, "triage", state, EvalOptions { model: .None, policy: .None })
+    match outcome {
+        .Ok(.Rejected(.ProbabilityBelowMinimum)) => (),
+        _ => assert false,
+    }
+}
+
+test "sdk evaluate rejects unknown decisions and bundles by type" {
+    let text = "[decision.result]\ntype = 'noul'\nquestion = 'Q'\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let client = scripted_client([])
+    let state: std.json.Value = .Str { value: "ctx" }
+    let outcome = JevClient.evaluate(mut client, compiled.contract, "missing", state, EvalOptions { model: .None, policy: .None })
+    assert outcome is .Err(.InvalidInput { reason: "unknown-decision" })
+}
+
+test "sdk bundle evaluation is atomic through one request" {
+    let text = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\npolicy = 'floor'\n\n[decision.triage.questions.safety]\ntype = 'noul'\nquestion = 'Is the action safe?'\n\n[decision.triage.questions.risk]\ntype = 'noul'\nquestion = 'Is the risk acceptable?'\n\n[policy.floor]\ntype = 'probability'\nat_least = 0.95\n"
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let body = "{\"model\":\"m\",\"answers\":{\"risk\":{\"type\":\"noul\",\"noul\":0.99},\"safety\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, body))
+    let client = scripted_client(steps)
+    let state: std.json.Value = .Str { value: "do it" }
+    let outcome = JevClient.evaluate_bundle(mut client, compiled.contract, "triage", state, EvalOptions { model: .None, policy: .None })
+    match outcome {
+        .Ok(.Rejected(diagnostics)) => {
+            // One rejected child rejects the whole bundle; diagnostics carry
+            // names and dispositions only, never judgment values.
+            assert diagnostics.len() == 2
+            let .Some(first) = diagnostics.get_view(0) else {
+                assert false
+                return
+            }
+            assert first.name == "risk"
+            assert first.status is .Accepted
+            let .Some(second) = diagnostics.get_view(1) else {
+                assert false
+                return
+            }
+            assert second.name == "safety"
+            match second.status {
+                .Rejected(.ProbabilityBelowMinimum) => (),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    if client.transport is .Scripted(scripted) {
+        // Exactly one request: bundles never fan out or discover models.
+        assert scripted.calls == 1
+    } else {
+        assert false
+    }
+}
+
+test "sdk discovery is explicit, cached and identity bound" {
+    provide { std.sys.Clock.Test } {
+        let steps: Vec<ScriptedStep> = []
+        steps.push(respond(200, SDK_MODELS_BODY))
+        steps.push(respond(200, SDK_NOUL_BODY))
+        steps.push(respond(200, SDK_MODELS_BODY))
+        let client = scripted_client(steps)
+
+        let catalog = match JevClient.models(mut client) {
+            .Ok(catalog) => catalog,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert catalog.models.len() == 1
+        assert catalog.models[0].name == "jev-preview"
+        assert catalog.capabilities.noul
+
+        // Second call is a cache hit: no second transport call.
+        let again = match JevClient.models(mut client) {
+            .Ok(catalog) => catalog,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert again.models.len() == 1
+        if client.transport is .Scripted(scripted) {
+            assert scripted.calls == 1
+        } else {
+            assert false
+        }
+
+        // Evaluation performs no hidden discovery.
+        let outcome = JevClient.noul(mut client, "Q?", "ctx", .None, .None)
+        assert outcome is .Ok(_)
+        if client.transport is .Scripted(scripted) {
+            assert scripted.calls == 2
+        } else {
+            assert false
+        }
+
+        // The documented TTL expiry re-fetches on the next explicit call.
+        std.sys.Clock.Test.advance(std.time.millis(301000))
+        let fresh = match JevClient.models(mut client) {
+            .Ok(catalog) => catalog,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert fresh.models.len() == 1
+        if client.transport is .Scripted(scripted) {
+            assert scripted.calls == 3
+        } else {
+            assert false
+        }
+    }
+}
+
+test "sdk model selection uses explicit then contract then profile default" {
+    let text = "[decision.result]\ntype = 'noul'\nquestion = 'Q?'\nmodel = 'contract-model'\n"
+    let state: std.json.Value = .Str { value: "ctx" }
+    let .Some(explicit_body) = contract_body(text, "result", state, .Some("explicit-model")) else {
+        assert false
+        return
+    }
+    let .Some(contract_body_text) = contract_body(text, "result", state, .None) else {
+        assert false
+        return
+    }
+
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Q?", "ctx", .Some("explicit-model"), .None)
+    assert outcome is .Ok(_)
+    if client.transport is .Scripted(scripted) {
+        let captured = scripted.captured[0]
+        assert captured.body == explicit_body
+        assert captured.body.contains("\"model\":\"explicit-model\"")
+    } else {
+        assert false
+    }
+
+    let .Ok(compiled) = compile_contract(text) else {
+        assert false
+        return
+    }
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.evaluate(mut client, compiled.contract, "result", state.clone(), EvalOptions { model: .None, policy: .None })
+    assert outcome is .Ok(_)
+    if client.transport is .Scripted(scripted) {
+        let captured = scripted.captured[0]
+        assert captured.body == contract_body_text
+        assert captured.body.contains("\"model\":\"contract-model\"")
+    } else {
+        assert false
+    }
+
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, SDK_NOUL_BODY))
+    let client = scripted_client(steps)
+    let outcome = JevClient.evaluate(mut client, compiled.contract, "result", state, EvalOptions { model: .Some("explicit-model"), policy: .None })
+    // A conflicting explicit model is a contract-semantics conflict, never a
+    // silent substitution.
+    assert outcome is .Err(.InvalidInput { reason: "model-conflict" })
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 0
+    } else {
+        assert false
+    }
+
+    // Non-conflicting selection keeps the documented precedence: explicit
+    // override, then contract model, then the profile default.
+    assert select_model(.Offline, .Some("contract-model"), .Some("contract-model")) == .Some("contract-model")
+    assert select_model(.Offline, .Some("explicit-model"), .None) == .Some("explicit-model")
+    assert select_model(.Offline, .None, .Some("contract-model")) == .Some("contract-model")
+    assert select_model(.Profile { name: "personal", origin: "https://api.typesafe.ai", model: .Some("profile-model") }, .None, .None) == .Some("profile-model")
+}
+
+test "sdk malformed and failed responses stay typed" {
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(200, "not json"))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Q?", "ctx", .None, .None)
+    match outcome {
+        .Err(.Wire(_)) => (),
+        _ => assert false,
+    }
+
+    let steps: Vec<ScriptedStep> = []
+    steps.push(respond(401, "{\"detail\":\"bad key\"}"))
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Q?", "ctx", .None, .None)
+    match outcome {
+        .Err(.Api { status, .. }) => assert status == 401,
+        _ => assert false,
+    }
+
+    let steps: Vec<ScriptedStep> = []
+    let client = scripted_client(steps)
+    let outcome = JevClient.noul(mut client, "Q?", "ctx", .None, .None)
+    assert outcome is .Err(.Transport(_))
+}
+
+test "sdk from_profile validates locally and stays fail closed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-sdk") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.path(temp))
+        std.sys.Env.Test.unset("HOME")
+        let directory = "${std.r#test.TempDir.path(temp)}/bloodjev"
+        std.sys.Fs.create_dir_mode(directory, 0o700) catch {
+            _ => {
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        let config = "schema_version = 1\n\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\nmodel = \"jev-preview\"\ntimeout_ms = 30000\n"
+        std.sys.Fs.write_atomic("${directory}/config.toml", std.bytes.of_str(config).view_of()) catch {
+            _ => {
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+
+        let client = match JevClient.from_profile("personal", .None) {
+            .Ok(client) => client,
+            .Err(error) => {
+                let _ = error
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        // Operations fail closed with the security gate before any network,
+        // credential or request work.
+        match JevClient.noul(mut client, "Q?", "ctx", .None, .None) {
+            .Err(.SecurityGate { .. }) => (),
+            _ => assert false,
+        }
+        match JevClient.models(mut client) {
+            .Err(.SecurityGate { .. }) => (),
+            _ => assert false,
+        }
+
+        match JevClient.from_profile("missing", .None) {
+            .Err(.Config(_)) => (),
+            _ => assert false,
+        }
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}

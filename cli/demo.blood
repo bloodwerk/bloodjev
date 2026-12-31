@@ -1,0 +1,50 @@
+namespace bloodjev
+fn demo_read_input(path: str) -> Result<str, CliOutput> needs { std.sys.Fs } {
+    if path == "-" {
+        return .Err(cli_error(2, "application input requires a file"))
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, CLI_MAX_INPUT_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, .. } => return .Err(cli_error(2, "input exceeds the documented limit")),
+        std.sys.IoError { .. } => return .Err(cli_error(1, "could not read input")),
+    }
+    let text = bytes.to_str() catch {
+        _ => return .Err(cli_error(2, "input is not valid UTF-8")),
+    }
+    .Ok("${text}")
+}
+fn run_demo_command(request: CliRequest) -> CliOutput needs { std.sys.Fs } {
+    // Application input is one JSON document via `--input FILE` or
+    // `--context JSON`; the app parses and validates its own schema.
+    if request.question is .Some(_) || request.image_path is .Some(_) || !request.choices.is_empty() || request.dir_path is .Some(_) || request.use_stdin {
+        return cli_error(2, "application input is one JSON document via --input FILE or --context JSON")
+    }
+    let app = if request.input_path is .Some(path) {
+        let text = match demo_read_input(path) {
+            .Ok(text) => text,
+            .Err(output) => return output,
+        }
+        AppOptions { context: .None, input_text: .Some(text), model: request.model.clone() }
+    } else {
+        AppOptions { context: request.context_text.clone(), input_text: .None, model: request.model.clone() }
+    }
+    let name = match request.path {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing demo name"),
+    }
+    let case_name = match request.case_name {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing case"),
+    }
+    let provider_name = match request.provider {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing provider"),
+    }
+    match run_demo(name, case_name, provider_name, request.fixtures, app) {
+        .Ok(report) => CliOutput { exit_code: 0, stdout: report, stderr: "" },
+        .Err(.UnknownDemo) => cli_error(2, "unknown demo: ${name}"),
+        .Err(.UnknownCase) => cli_error(2, "unknown case: ${case_name}"),
+        .Err(.UnsupportedProvider) => cli_error(2, "unsupported provider for demo: ${provider_name}"),
+        .Err(.Failed { message }) => cli_error(1, message),
+    }
+}
+

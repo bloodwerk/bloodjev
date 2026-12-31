@@ -1,7 +1,10 @@
 Package {
     name: "bloodjev"
     version: "0.1.0"
-    toolchain: "0.0.28"
     entry: "bloodjev.main"
-    deps: [Dep { name: "toml", source: .Blood }]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Path { path: "vendor/tls.awslc" }, caps: [.Fs, .Random], allow_ffi: true }
+    ]
 }

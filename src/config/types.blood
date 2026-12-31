@@ -1,0 +1,53 @@
+namespace bloodjev
+
+pub enum ProfileError {
+    MalformedConfig,
+    UnsupportedSchema { version: u64 },
+    MissingField { field: str },
+    UnknownField { field: str },
+    InvalidField { field: str },
+    UnknownProfile { name: str },
+    DuplicateProfile { name: str },
+    ConfirmationRequired,
+    MissingConfigHome,
+    InvalidConfigPath,
+    ConfigIo,
+    PermissionDenied,
+    InsecureConfigDirectory,
+}
+
+pub struct ConfigPaths {
+    pub config_dir: str
+    pub config_file: str
+}
+
+pub struct ProfileSettings {
+    pub name: str
+    pub provider: str
+    pub base_url: str
+    pub model: Option<str>
+    pub timeout_ms: u64
+    pub credential_ref: Option<str>
+}
+
+pub struct ProfilesConfig {
+    pub schema_version: u64
+    pub default_profile: Option<str>
+    pub profiles: Vec<ProfileSettings>
+}
+
+pub struct ProfileOverrides {
+    pub provider: Option<str>
+    pub base_url: Option<str>
+    pub model: Option<str>
+    pub timeout_ms: Option<u64>
+}
+
+pub struct ResolvedProfile {
+    pub name: str
+    pub provider: str
+    pub base_url: str
+    pub model: Option<str>
+    pub timeout_ms: u64
+    pub credential_ref: Option<str>
+}

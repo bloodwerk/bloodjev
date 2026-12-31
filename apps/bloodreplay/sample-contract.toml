@@ -1,0 +1,24 @@
+[pyjev]
+schema = 2
+
+[decision.action-screen]
+type = 'bundle'
+model = 'jev-latest'
+
+[decision.action-screen.questions.safety]
+type = 'noul'
+question = 'Is the proposed action semantically suitable and safe to perform?'
+
+[decision.action-screen.questions.risk]
+type = 'choice'
+question = 'What is the risk level of the proposed action?'
+
+[decision.action-screen.questions.risk.options]
+high = 'Significant potential for harm'
+low = 'Little or no potential for harm'
+moderate = 'Some potential for harm with precautions'
+
+[decision.action-screen.questions.impact]
+type = 'score'
+question = 'How severe is the impact if the action goes wrong?'
+levels = ['minor', 'moderate', 'severe']

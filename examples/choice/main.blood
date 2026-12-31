@@ -1,0 +1,58 @@
+namespace bloodjev
+
+// SDK example (BJ3-008): typed choice classification over a fixed, nonempty,
+// unique choice set. The distribution is exposed with the selected label and
+// confidence; dispatch over the label is deterministic application code.
+
+priv fn example_choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str) -> Result<str, ClientError> {
+    match JevClient.choice(mut client, question, choices, context, .None, .None) {
+        .Ok(.Ungated(judgment)) => {
+            match judgment {
+                .Choice(result) => .Ok("classified: ${result.value} confidence=${std.text.show(result.confidence)} (dispatch is application-owned)"),
+                _ => .Ok("classified: unexpected type"),
+            }
+        },
+        .Ok(.Accepted(judgment)) => {
+            match judgment {
+                .Choice(result) => .Ok("classified: ${result.value} confidence=${std.text.show(result.confidence)}"),
+                _ => .Ok("classified: unexpected type"),
+            }
+        },
+        .Ok(.Rejected(reason)) => .Ok("rejected: ${policy_rejection_code(reason)}"),
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+test "example choice classifies over a fixed label set" {
+    let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.875,\"probabilities\":{\"billing\":0.875,\"engineering\":0.0625,\"general\":0.03125,\"operations\":0.03125}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let choices: Vec<str> = []
+    choices.push("billing")
+    choices.push("engineering")
+    choices.push("general")
+    choices.push("operations")
+    let .Ok(text) = example_choice(mut client, "Which support category matches?", choices, "I was charged twice.") else {
+        assert false
+        return
+    }
+    assert text.contains("classified: billing")
+    assert text.contains("dispatch is application-owned")
+}
+
+test "example choice refuses empty or duplicate choice sets" {
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new([])))
+    let empty: Vec<str> = []
+    match example_choice(mut client, "Q", empty, "C") {
+        .Err(error) => assert error is .InvalidInput { .. },
+        .Ok(_) => assert false,
+    }
+    let duplicated: Vec<str> = []
+    duplicated.push("billing")
+    duplicated.push("billing")
+    match example_choice(mut client, "Q", duplicated, "C") {
+        .Err(error) => assert error is .InvalidInput { .. },
+        .Ok(_) => assert false,
+    }
+}

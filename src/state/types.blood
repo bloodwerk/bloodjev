@@ -1,0 +1,26 @@
+namespace bloodjev
+pub enum StateError {
+    UnsupportedKeyword { keyword: str },
+    InvalidSchema { field: str },
+    TypeMismatch { path: str },
+    MissingRequired { path: str },
+    UnexpectedProperty { path: str },
+    ConstraintViolated { path: str, constraint: str },
+    ProjectionConflict { path: str },
+    ProjectionMissing { path: str },
+    ProjectionSparse { path: str },
+    ProjectionSyntax { path: str },
+    ProjectionSource { path: str },
+    SchemaPathNotAllowed { path: str },
+    SchemaReadFailed,
+}
+
+pub enum PathToken {
+    Key(str),
+    Index(u64),
+}
+
+struct ProjectPath {
+    label: str
+    tokens: Vec<PathToken>
+}

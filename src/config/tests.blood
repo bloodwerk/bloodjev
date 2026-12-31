@@ -1,0 +1,407 @@
+namespace bloodjev
+
+fn test_profile(name: str, model: Option<str>, timeout_ms: u64) -> ProfileSettings {
+    ProfileSettings {
+        name: name.clone(),
+        provider: "typesafe",
+        base_url: "https://api.typesafe.ai",
+        model: model.clone(),
+        timeout_ms,
+        credential_ref: .Some("bloodjev/${name}"),
+    }
+}
+
+fn test_overrides(model: Option<str>, timeout_ms: Option<u64>) -> ProfileOverrides {
+    ProfileOverrides { provider: .None, base_url: .None, model: model.clone(), timeout_ms }
+}
+
+test "config paths honor XDG and require HOME only as fallback" {
+    let .Ok(xdg) = config_paths(.Some("/tmp/bloodjev-xdg"), .None) else {
+        assert false
+        return
+    }
+    assert xdg.config_dir == "/tmp/bloodjev-xdg/bloodjev"
+    assert xdg.config_file == "/tmp/bloodjev-xdg/bloodjev/config.toml"
+    let .Ok(xdg_with_slash) = config_paths(.Some("/tmp/bloodjev-xdg/"), .None) else {
+        assert false
+        return
+    }
+    assert xdg_with_slash.config_dir == "/tmp/bloodjev-xdg/bloodjev"
+
+    let .Ok(home) = config_paths(.None, .Some("/home/tester")) else {
+        assert false
+        return
+    }
+    assert home.config_dir == "/home/tester/.config/bloodjev"
+    assert home.config_file == "/home/tester/.config/bloodjev/config.toml"
+
+    match config_paths(.None, .None) {
+        .Err(.MissingConfigHome) => (),
+        _ => assert false,
+    }
+    match config_paths(.Some(""), .Some("")) {
+        .Err(.MissingConfigHome) => (),
+        _ => assert false,
+    }
+    match config_paths(.Some("/tmp/../escape"), .None) {
+        .Err(.InvalidConfigPath) => (),
+        _ => assert false,
+    }
+    match config_paths(.Some("relative"), .None) {
+        .Err(.InvalidConfigPath) => (),
+        _ => assert false,
+    }
+}
+
+test "profile config strictly parses version fields origin names and timeout" {
+    let valid = "schema_version = 1\n[default]\nprofile = \"personal\"\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\nmodel = \"jev-latest\"\ntimeout_ms = 30000\ncredential_ref = \"bloodjev/personal\"\n"
+    let .Ok(config) = parse_profiles_config(valid) else {
+        assert false
+        return
+    }
+    assert config.schema_version == 1
+    assert config.default_profile == .Some("personal")
+    assert config.profiles.len() == 1
+
+    match parse_profiles_config("schema_version = 2\n[profiles]\n") {
+        .Err(.UnsupportedSchema { version }) => assert version == 2,
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\nextra = true\n") {
+        .Err(.UnknownField { field }) => assert field == "profiles.personal.extra",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://attacker.example\"\n") {
+        .Err(.InvalidField { field }) => assert field == "profile.base_url",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.personal]\nprovider = \"other\"\nbase_url = \"https://api.typesafe.ai\"\n") {
+        .Err(.InvalidField { field }) => assert field == "profile.provider",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\ntimeout_ms = 999\n") {
+        .Err(.InvalidField { field }) => assert field == "profile.timeout_ms",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\ntimeout_ms = 120001\n") {
+        .Err(.InvalidField { field }) => assert field == "profile.timeout_ms",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[default]\nprofile = \"missing\"\n[profiles]\n") {
+        .Err(.UnknownProfile { name }) => assert name == "missing",
+        _ => assert false,
+    }
+    match parse_profiles_config("schema_version = 1\n[profiles.\"../outside\"]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\n") {
+        .Err(.InvalidField { field }) => assert field == "profiles.../outside",
+        _ => assert false,
+    }
+    assert parse_profiles_config("not toml").is_err()
+}
+
+test "profile operations serialize deterministically and require removal confirmation" {
+    let empty = empty_profiles_config()
+    let .Ok(personal) = profile_create(empty, test_profile("personal", .Some("model \"quoted\""), 30000), true) else {
+        assert false
+        return
+    }
+    let .Ok(work) = profile_create(personal, test_profile("work", .Some("work-model"), 60000), false) else {
+        assert false
+        return
+    }
+    let .Ok(serialized) = serialize_profiles_config(work) else {
+        assert false
+        return
+    }
+    let .Ok(parsed) = parse_profiles_config(serialized) else {
+        assert false
+        return
+    }
+    let .Ok(serialized_again) = serialize_profiles_config(parsed) else {
+        assert false
+        return
+    }
+    assert serialized == serialized_again
+    assert parsed.profiles.len() == 2
+
+    match profile_create(parsed, test_profile("personal", .Some("duplicate-model"), 30000), false) {
+        .Err(.DuplicateProfile { name }) => assert name == "personal",
+        _ => assert false,
+    }
+    let .Ok(selected) = profile_use(parsed, "work") else {
+        assert false
+        return
+    }
+    assert selected.default_profile == .Some("work")
+    match profile_use(selected, "missing") {
+        .Err(.UnknownProfile { name }) => assert name == "missing",
+        _ => assert false,
+    }
+    match profile_remove(selected, "work", false) {
+        .Err(.ConfirmationRequired) => (),
+        _ => assert false,
+    }
+    let .Ok(removed) = profile_remove(selected, "work", true) else {
+        assert false
+        return
+    }
+    assert removed.default_profile.is_none()
+    assert removed.profiles.len() == 1
+    let .Some(profile) = removed.profiles.get_view(0) else {
+        assert false
+        return
+    }
+    assert profile.name == "personal"
+}
+
+test "profile and setting precedence is explicit then environment then selected profile" {
+    let .Ok(personal) = profile_create(empty_profiles_config(), test_profile("personal", .Some("profile-model"), 30000), true) else {
+        assert false
+        return
+    }
+    let .Ok(config) = profile_create(personal, test_profile("work", .Some("work-profile-model"), 60000), false) else {
+        assert false
+        return
+    }
+    let .Ok(resolved) = resolve_profile(
+        config,
+        .Some("personal"),
+        .Some("work"),
+        test_overrides(.Some("cli-model"), .Some(7000)),
+        test_overrides(.Some("env-model"), .Some(5000)),
+    ) else {
+        assert false
+        return
+    }
+    assert resolved.name == "personal"
+    assert resolved.model == .Some("cli-model")
+    assert resolved.timeout_ms == 7000
+
+    let .Ok(environment_selected) = resolve_profile(
+        config,
+        .None,
+        .Some("work"),
+        test_overrides(.None, .None),
+        test_overrides(.Some("env-model"), .Some(5000)),
+    ) else {
+        assert false
+        return
+    }
+    assert environment_selected.name == "work"
+    assert environment_selected.model == .Some("env-model")
+    assert environment_selected.timeout_ms == 5000
+
+    let .Ok(configured_default) = resolve_profile(
+        config,
+        .None,
+        .None,
+        test_overrides(.None, .None),
+        test_overrides(.None, .None),
+    ) else {
+        assert false
+        return
+    }
+    assert configured_default.name == "personal"
+
+    let .Ok(no_default) = profile_create(empty_profiles_config(), test_profile("personal", .Some("profile-model"), 30000), false) else {
+        assert false
+        return
+    }
+    assert no_default.default_profile.is_none()
+    let .Ok(builtin_default) = resolve_profile(
+        no_default,
+        .None,
+        .None,
+        test_overrides(.None, .None),
+        test_overrides(.None, .None),
+    ) else {
+        assert false
+        return
+    }
+    assert builtin_default.name == "default"
+    assert builtin_default.model.is_none()
+
+    match resolve_profile(config, .Some("missing"), .None, test_overrides(.None, .None), test_overrides(.None, .None)) {
+        .Err(.UnknownProfile { name }) => assert name == "missing",
+        _ => assert false,
+    }
+
+    match resolve_profile(
+        config,
+        .None,
+        .None,
+        ProfileOverrides { provider: .None, base_url: .Some("https://other.example"), model: .None, timeout_ms: .None },
+        test_overrides(.None, .None),
+    ) {
+        .Err(.InvalidField { field }) => assert field == "profile.base_url",
+        _ => assert false,
+    }
+}
+
+test "config storage uses private directories and atomically round trips profiles" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-config") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let path = "${std.r#test.TempDir.path(temp)}/bloodjev/config.toml"
+        let .Ok(initial) = load_profile_config_at(path) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        assert initial.profiles.is_empty()
+        let .Ok(config) = profile_create(empty_profiles_config(), test_profile("personal", .Some("jev-latest"), 30000), true) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        assert save_profile_config_at(path, config).is_ok()
+        let .Ok(loaded) = load_profile_config_at(path) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        assert loaded.default_profile == .Some("personal")
+        assert loaded.profiles.len() == 1
+
+        let file_stat = std.sys.Fs.lstat(path) catch {
+            _ => {
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        let dir_stat = std.sys.Fs.lstat("${std.r#test.TempDir.path(temp)}/bloodjev") catch {
+            _ => {
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        assert (file_stat.mode & 0o777) == 0o600
+        assert (dir_stat.mode & 0o777) == 0o700
+
+        let .Ok(encoded) = serialize_profiles_config(loaded) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        assert !encoded.contains("api_key")
+        assert !encoded.contains("secret")
+
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("not toml").view_of()) catch {
+            _ => {
+                assert false
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        match load_profile_config_at(path) {
+            .Err(.MalformedConfig) => (),
+            _ => assert false,
+        }
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+struct ConfigWriteTask {
+    path: str
+    config: ProfilesConfig
+}
+
+fn run_config_write_task(move task: ConfigWriteTask) -> bool needs { std.sys.Fs } {
+    save_profile_config_at(task.path, task.config).is_ok()
+}
+
+test "concurrent config writes leave one complete valid document" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-config-concurrent") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let path = "${std.r#test.TempDir.path(temp)}/bloodjev/config.toml"
+        let .Ok(first_config) = profile_create(empty_profiles_config(), test_profile("first", .Some("first-model"), 30000), true) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        let .Ok(second_config) = profile_create(empty_profiles_config(), test_profile("second", .Some("second-model"), 60000), true) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        let first_task = ConfigWriteTask { path: path.clone(), config: first_config }
+        let first = std.sys.Thread.spawn(move first_task, std.sys.Thread.Options {}, run_config_write_task)
+        let first_thread = match first {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        let second_task = ConfigWriteTask { path: path.clone(), config: second_config }
+        let second = std.sys.Thread.spawn(move second_task, std.sys.Thread.Options {}, run_config_write_task)
+        let second_thread = match second {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                let _ = std.sys.Thread.join(move first_thread)
+                std.r#test.TempDir.close_quiet(temp)
+                return
+            },
+        }
+        assert std.sys.Thread.join(move first_thread)
+        assert std.sys.Thread.join(move second_thread)
+        let .Ok(config) = load_profile_config_at(path) else {
+            assert false
+            std.r#test.TempDir.close_quiet(temp)
+            return
+        }
+        assert config.profiles.len() == 1
+        assert config.default_profile == .Some("first") || config.default_profile == .Some("second")
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "permission failures map to a typed profile error" {
+    assert profile_io_error(std.sys.IoError { kind: .Denied, path: "/tmp/private-config" }) is .PermissionDenied
+}
+
+test "environment paths and overrides use only documented names" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/env-config")
+        std.sys.Env.Test.unset("HOME")
+        let .Ok(xdg_paths) = user_config_paths() else {
+            assert false
+            return
+        }
+        assert xdg_paths.config_file == "/tmp/env-config/bloodjev/config.toml"
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let .Ok(home_paths) = user_config_paths() else {
+            assert false
+            return
+        }
+        assert home_paths.config_file == "/home/tester/.config/bloodjev/config.toml"
+
+        std.sys.Env.Test.set("BLOODJEV_PROFILE", "work")
+        std.sys.Env.Test.set("BLOODJEV_MODEL", "env-model")
+        std.sys.Env.Test.set("BLOODJEV_TIMEOUT_MS", "5000")
+        let .Ok((name, overrides)) = profile_environment() else {
+            assert false
+            return
+        }
+        assert name == .Some("work")
+        assert overrides.model == .Some("env-model")
+        assert overrides.timeout_ms == .Some(5000)
+
+        std.sys.Env.Test.set("BLOODJEV_TIMEOUT_MS", "invalid")
+        match profile_environment() {
+            .Err(.InvalidField { field }) => assert field == "BLOODJEV_TIMEOUT_MS",
+            _ => assert false,
+        }
+    }
+}

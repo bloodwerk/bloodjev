@@ -60,7 +60,7 @@ Source-first inventory of the pinned upstream protocol and BloodJev 0.2.0 status
 
 Result mapping is by question name, never by position. Answer `type` must match its question `type`.
 
-- Box cardinality: one box per question (pinned PyJev semantics); there is no explicit not-found outcome. When absence matters, ask a companion Noul question in the same request (documented no-detection behavior). Pixel mapping (floor, clamped) and self-contained SVG overlays live in `image.blood`; image byte and dimension bounds are enforced there at the asset-handling boundary.
+- Box cardinality: one box per question (pinned PyJev semantics); there is no explicit not-found outcome. When absence matters, ask a companion Noul question in the same request (documented no-detection behavior). Pixel mapping (floor, clamped) and self-contained SVG overlays live in `src/image.blood`; image byte and dimension bounds are enforced there at the asset-handling boundary.
 ## Response envelope (`SystemOneResponse`)
 
 | Field | Required | Status | Notes |

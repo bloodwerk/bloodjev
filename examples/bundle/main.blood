@@ -1,0 +1,57 @@
+namespace bloodjev
+
+// SDK example (BJ3-008): atomic bundle evaluation with deterministic policy
+// bindings. One request answers every question; one rejected child rejects
+// the whole bundle, and diagnostics carry names and dispositions only.
+
+const EXAMPLE_BUNDLE_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\npolicy = 'floor'\n\n[decision.triage.questions.safety]\ntype = 'noul'\nquestion = 'Is the action safe?'\n\n[decision.triage.questions.risk]\ntype = 'noul'\nquestion = 'Is the risk acceptable?'\n\n[policy.floor]\ntype = 'probability'\nat_least = 0.95\n"
+
+priv fn example_bundle(mut client: JevClient, state: std.json.Value) -> Result<str, ClientError> {
+    let .Ok(compiled) = compile_contract(EXAMPLE_BUNDLE_CONTRACT) else {
+        return .Err(.InvalidInput { reason: "example-contract" })
+    }
+    match JevClient.evaluate_bundle(mut client, compiled.contract, "triage", state.clone(), EvalOptions { model: .None, policy: .None }) {
+        .Ok(.Accepted(judgments)) => {
+            let summary = "accepted: ${judgments.len()} named judgments (one request, atomic)"
+            .Ok(summary)
+        },
+        .Ok(.Rejected(diagnostics)) => {
+            // Diagnostics carry names and dispositions only: judgment values
+            // are never echoed into rejection output.
+            let summary = "rejected: ${diagnostics.len()} child diagnostics (atomic; no actionable values)"
+            .Ok(summary)
+        },
+        .Err(error) => .Err(error.clone()),
+    }
+}
+
+test "example bundle evaluates atomically through one request" {
+    let body = "{\"model\":\"m\",\"answers\":{\"risk\":{\"type\":\"noul\",\"noul\":0.99},\"safety\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let state: std.json.Value = .Str { value: "do it" }
+    let .Ok(text) = example_bundle(mut client, state) else {
+        assert false
+        return
+    }
+    assert text.contains("rejected: 2 child diagnostics")
+    if client.transport is .Scripted(scripted) {
+        assert scripted.calls == 1
+    } else {
+        assert false
+    }
+}
+
+test "example bundle accepts only when every child passes" {
+    let body = "{\"model\":\"m\",\"answers\":{\"risk\":{\"type\":\"noul\",\"noul\":0.99},\"safety\":{\"type\":\"noul\",\"noul\":0.99}},\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}"
+    let steps: Vec<ScriptedStep> = []
+    steps.push(.Respond { status: 200, body, headers: [] })
+    let client = JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    let state: std.json.Value = .Str { value: "do it" }
+    let .Ok(text) = example_bundle(mut client, state) else {
+        assert false
+        return
+    }
+    assert text.contains("accepted: 2 named judgments")
+}

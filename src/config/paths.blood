@@ -1,0 +1,42 @@
+namespace bloodjev
+
+const DEFAULT_CONFIG_RELATIVE: str = ".config/bloodjev"
+const CONFIG_FILE_NAME: str = "config.toml"
+
+priv fn normalized_config_home(path: str) -> Result<str, ProfileError> {
+    if path.is_empty() || !path.starts_with("/") || path.contains("\\") || path.contains("\u{0}") {
+        return .Err(.InvalidConfigPath)
+    }
+    for component in path.split("/") {
+        if component == ".." {
+            return .Err(.InvalidConfigPath)
+        }
+    }
+    let normalized = std.path.normalize(path)
+    if normalized == "/" {
+        return .Err(.InvalidConfigPath)
+    }
+    .Ok(normalized)
+}
+
+priv fn valid_config_home(path: str) -> bool {
+    match normalized_config_home(path) {
+        .Ok(normalized) => normalized == path,
+        .Err(_) => false,
+    }
+}
+
+priv fn config_paths(xdg_config_home: Option<str>, home: Option<str>) -> Result<ConfigPaths, ProfileError> {
+    let root = match xdg_config_home {
+        .Some(value) if !value.is_empty() => "${normalized_config_home(value)?}/bloodjev",
+        _ => match home {
+            .Some(home_path) if !home_path.is_empty() => "${normalized_config_home(home_path)?}/${DEFAULT_CONFIG_RELATIVE}",
+            _ => return .Err(.MissingConfigHome),
+        },
+    }
+    .Ok(ConfigPaths { config_dir: root, config_file: "${root}/${CONFIG_FILE_NAME}" })
+}
+
+priv fn user_config_paths() -> Result<ConfigPaths, ProfileError> needs { std.sys.Env } {
+    config_paths(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+}

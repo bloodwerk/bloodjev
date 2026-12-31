@@ -1,0 +1,30 @@
+namespace bloodjev
+fn safe_schema_path(path: str) -> bool {
+    !path.trim().is_empty() && !path.starts_with("/") && !path.contains("..") && !path.contains("\\") && !path.contains("://")
+}
+
+// External schema files resolve relative to the contract directory with an
+// explicit bounded read. Remote references are refused by design.
+pub fn load_state_schema(contract_dir: str, path: str) -> Result<std.json.Value, StateError> needs { std.sys.Fs } {
+    if !safe_schema_path(path) {
+        return .Err(.SchemaPathNotAllowed { path: path.clone() })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded("${contract_dir}/${path}", MAX_SCHEMA_BYTES) catch {
+        _ => return .Err(.SchemaReadFailed),
+    }
+    let text = bytes.to_str() catch {
+        _ => return .Err(.SchemaReadFailed),
+    }
+    let schema: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.InvalidSchema { field: path.clone() }),
+    }
+    check_state_schema(schema)?
+    .Ok(schema)
+}
+
+fn decode_json(text: str) -> Result<std.json.Value, ()> {
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(()),
+    }
+    .Ok(value)
+}

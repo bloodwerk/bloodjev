@@ -1,0 +1,267 @@
+namespace bloodjev
+fn run_decide(compiled: CompiledContract, name: str) -> CliOutput {
+    let contract = compiled.contract
+    let .Some(decision) = find_decision(contract, name) else {
+        return cli_error(2, "unknown decision: ${name}")
+    }
+    let .Ok(judgment) = fake_judgment(decision) else {
+        return cli_error(1, "could not construct a valid fake result")
+    }
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        box: true,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    let response = FakeResponse.Judgment(judgment)
+    let provider = FakeProvider.new(capabilities, move response)
+    let execution = execute_fake(move provider, decision)
+    let call_count = execution.call_count
+    let judgment = match execution.result {
+        .Err(error) => return execution_cli_error(error),
+        .Ok(judgment) => judgment,
+    }
+    let outcome: PolicyOutcome = if decision.policy is .Some(policy_name) {
+        let .Some(policy) = find_policy(contract, policy_name) else {
+            return cli_error(2, "unknown policy: ${policy_name}")
+        }
+        match apply_policy(policy, move judgment) {
+            .Ok(outcome) => outcome,
+            .Err(error) => return policy_cli_error(error),
+        }
+    } else {
+        .Accepted(judgment)
+    }
+    match outcome {
+        .Accepted(accepted) => {
+            let json = json_accepted(name, "fake", .None, accepted, call_count)
+            CliOutput { exit_code: 0, stdout: json, stderr: "" }
+        },
+        .Rejected(reason) => {
+            let json = json_rejected(name, "fake", .None, reason, call_count)
+            CliOutput { exit_code: 3, stdout: json, stderr: "" }
+        },
+    }
+}
+
+fn decide_fixtures(request: CliRequest) -> str {
+    match request.fixtures {
+        .Some(root) => root.clone(),
+        .None => "tests/fixtures/system_one",
+    }
+}
+
+fn resolve_cli_state(inputs: CliInputs, decision: DecisionContract) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let raw: std.json.Value = match inputs.state_text {
+        .Some(text) => {
+            let decoded: std.json.Value = std.json.decode(text) catch {
+                _ => return .Err("state is not valid JSON"),
+            }
+            decoded
+        },
+        .None => .Str { value: "" },
+    }
+    let schema: Option<std.json.Value> = match decision.state_schema {
+        .Some(content) => {
+            if content is .String { value: schema_path } {
+                match inputs.primary_path {
+                    .Some(path) => {
+                        if path == "-" {
+                            return .Err("external state schema needs a contract file path")
+                        }
+                        let directory = std.path.parent(path) catch {
+                            _ => return .Err("cannot resolve contract directory"),
+                        }
+                        match load_state_schema(directory, schema_path) {
+                            .Ok(value) => .Some(value),
+                            .Err(_) => return .Err("cannot load state schema ${schema_path}"),
+                        }
+                    },
+                    .None => return .Err("external state schema needs a contract file path"),
+                }
+            } else {
+                let converted = content_to_value(content) catch {
+                    _ => return .Err("invalid state schema"),
+                }
+                match converted {
+                    .Ok(value) => .Some(value),
+                    .Err(_) => return .Err("invalid state schema"),
+                }
+            }
+        },
+        .None => .None,
+    }
+    match resolve_state(schema, decision.state_include, raw) {
+        .Ok(projected) => .Ok(projected),
+        .Err(_) => .Err("state does not satisfy the state contract"),
+    }
+}
+fn json_bundle_accepted(name: str, provider: str, provenance: str, accepted: Vec<NamedJudgment>, call_count: u64) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    writer.str(name)
+    writer.key("provider")
+    writer.str(provider)
+    writer.key("provenance")
+    writer.str(provenance)
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.key("status")
+    writer.str("accepted")
+    writer.key("results")
+    writer.begin_object()
+    for named in accepted {
+        writer.key(named.name)
+        json_judgment(mut writer, named.judgment)
+    }
+    writer.end_object()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn json_bundle_rejected(name: str, provider: str, provenance: str, diagnostics: Vec<ChildDiagnostic>, call_count: u64) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("decision")
+    writer.str(name)
+    writer.key("provider")
+    writer.str(provider)
+    writer.key("provenance")
+    writer.str(provenance)
+    writer.key("provider_calls")
+    writer.u64(call_count)
+    writer.key("status")
+    writer.str("rejected")
+    writer.key("reason")
+    writer.str("atomic_policy_rejection")
+    writer.key("children")
+    writer.begin_array()
+    for diagnostic in diagnostics {
+        writer.begin_object()
+        writer.key("name")
+        writer.str(diagnostic.name)
+        writer.key("status")
+        writer.str(match diagnostic.status {
+            .Accepted => "accepted",
+            .Rejected(_) => "rejected",
+        })
+        if diagnostic.status is .Rejected(reason) {
+            writer.key("reason")
+            writer.str(policy_rejection_code(reason))
+        }
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn live_unavailable(failure: TransportFailure) -> CliOutput {
+    match failure {
+        .TlsUnavailable { reason } => cli_error(2, "provider typesafe is unavailable: ${reason}"),
+        _ => cli_error(2, "provider typesafe is unavailable: transport failed before any request"),
+    }
+}
+
+// Complete live adapter path (BJ-017): model discovery, model verification,
+// request encoding and one send, then response decoding and failure
+// classification. The transport is security-gated in 0.2.0, so the first send
+// fails closed with zero network calls and no credential read. This is the
+// exact path the security gate must unlock before live support can be claimed.
+fn typesafe_decide_flow(wire_request: SystemOneRequest, query_model: Option<str>) -> CliOutput {
+    let discovery = match typesafe_models_request() {
+        .Ok(request) => request,
+        .Err(failure) => return live_unavailable(failure),
+    }
+    let live = Transport.Typesafe(TypesafeTransport { security_gate_passed: false })
+    let (live, outcome) = transport_send(move live, discovery)
+    let _ = live
+    let models_body = match outcome {
+        .Response(response) => {
+            if response.status != 200 {
+                let error = match decode_api_error(response.status, response.body) {
+                    .Ok(error) => error,
+                    .Err(_) => return cli_error(1, "malformed live error response"),
+                }
+                let _ = error
+                let label = match classify_api_status(response.status) {
+                    .Some(.Authentication) => "authentication",
+                    .Some(.RateLimit) => "rate_limit",
+                    .Some(.ClientRequest) => "client_request",
+                    .Some(.Server) => "server",
+                    .None => "unknown",
+                }
+                return cli_error(1, "live model discovery failed (${label})")
+            }
+            response.body
+        },
+        .Failed(failure) => return live_unavailable(failure),
+    }
+    let cards = match decode_models_response(models_body) {
+        .Ok(cards) => cards,
+        .Err(_) => return cli_error(1, "live model discovery response is malformed"),
+    }
+    if wire_request.model is .Some(model) {
+        let available = false
+        for card in cards {
+            if card.name == model {
+                available = true
+            }
+        }
+        if !available {
+            return cli_error(2, "requested model is not available")
+        }
+    }
+    match model_selection_matches(wire_request.model, query_model) {
+        .Ok(()) => (),
+        .Err(_) => return cli_error(2, "model query and body disagree"),
+    }
+    let body = match encode_request(wire_request) {
+        .Ok(body) => body,
+        .Err(_) => return cli_error(2, "cannot encode live request"),
+    }
+    let endpoint = match TransportEndpoint.new("https://api.typesafe.ai", "/v1/systemone") {
+        .Ok(endpoint) => endpoint,
+        .Err(failure) => return live_unavailable(failure),
+    }
+    let headers = system_one_headers(wire_request)
+    let request = match TransportRequest.new(.Post, endpoint, headers, body, 60000, 1048576) {
+        .Ok(request) => request,
+        .Err(failure) => return live_unavailable(failure),
+    }
+    let live = Transport.Typesafe(TypesafeTransport { security_gate_passed: false })
+    let (live, outcome) = transport_send(move live, request)
+    let _ = live
+    match outcome {
+        .Failed(failure) => live_unavailable(failure),
+        .Response(response) => {
+            if response.status != 200 {
+                let error = match decode_api_error(response.status, response.body) {
+                    .Ok(error) => error,
+                    .Err(_) => return cli_error(1, "malformed live error response"),
+                }
+                let _ = error
+                let label = match classify_api_status(response.status) {
+                    .Some(.Authentication) => "authentication",
+                    .Some(.RateLimit) => "rate_limit",
+                    .Some(.ClientRequest) => "client_request",
+                    .Some(.Server) => "server",
+                    .None => "unknown",
+                }
+                return cli_error(1, "live inference failed (${label})")
+            }
+            match evaluate_wire(wire_request, response.body, "typesafe/live", 1) {
+                .Ok(evaluation) => CliOutput {
+                    exit_code: 0,
+                    stdout: json_bundle_accepted("live", "typesafe", evaluation.provenance, evaluation.judgments, 1),
+                    stderr: "",
+                },
+                .Err(error) => cli_error(1, evaluation_error_code(error)),
+            }
+        },
+    }
+}
+

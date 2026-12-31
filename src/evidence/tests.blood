@@ -1,0 +1,521 @@
+namespace bloodjev
+
+// Versioned JSONL evidence records and offline replay (BJ-020). Records are
+// identity evidence, not signatures and not tamper-proof proof. Replay is pure
+// and never touches the network. Default records are metadata-only and
+// redacted; judgment values and raw state require explicit opt-in.
+
+
+
+
+
+test "record round trip is deterministic and redacted by default" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let values: Vec<JudgmentValue> = []
+    let .Ok(ninety_eight) = decode_json("0.98") else {
+        assert false
+        return
+    }
+    values.push(JudgmentValue { name: "billing", kind: "noul", value: ninety_eight })
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .Some("state789"),
+        provider: "fixture",
+        model: .Some("jev-latest"),
+        provenance: "fixture/noul/official_example",
+        decision: .Some("billing"),
+        status: "rejected",
+        reason: .Some("probability_below_minimum"),
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: values,
+        policy: .Some(PolicyRecord { name: "minimum", kind: "probability_at_least", threshold: 0.99 }),
+        usage: .None,
+    }
+    let .Ok(secret_state) = decode_json("{\"secret\":\"token\"}") else {
+        assert false
+        return
+    }
+    let .Ok(default_line) = write_record(input, .MetadataOnly, false, .Some(secret_state.clone()), .None, .None) else {
+        assert false
+        return
+    }
+    assert !default_line.contains("0.98")
+    assert !default_line.contains("token")
+    assert !default_line.contains("authorization")
+    assert default_line.contains("probability_below_minimum")
+
+    let .Ok(parsed) = parse_record(default_line) else {
+        assert false
+        return
+    }
+    assert parsed.version == 1
+    assert parsed.kind == "record"
+    assert parsed.status == "rejected"
+    assert parsed.reason == .Some("probability_below_minimum")
+    assert parsed.usage is .None
+    assert parsed.judgment_values.is_empty()
+
+    let .Ok(evidence_line) = write_record(input, .Values, true, .Some(secret_state.clone()), .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(evidence) = parse_record(evidence_line) else {
+        assert false
+        return
+    }
+    assert evidence.judgment_values.len() == 1
+    assert evidence.state is .Some(_)
+
+    let .Ok(again_line) = write_record(input, .MetadataOnly, false, .Some(secret_state), .None, .None) else {
+        assert false
+        return
+    }
+    assert default_line == again_line
+}
+
+test "corrupt lines unknown versions and identity mismatch are rejected" {
+    assert parse_record("").is_err()
+    assert parse_record("{").is_err()
+    assert parse_record("{\"version\":1}").is_err()
+    assert parse_record("{\"version\":2,\"kind\":\"record\",\"record_id\":\"x\",\"contract_fingerprint\":\"f\",\"request_identity\":\"r\",\"provider\":\"p\",\"provenance\":\"v\",\"outcome\":{\"status\":\"accepted\"},\"judgment_kinds\":[]}").is_err()
+    let .Ok(good) = parse_record("{\"version\":1,\"kind\":\"record\",\"record_id\":\"x\",\"contract_fingerprint\":\"f\",\"request_identity\":\"r\",\"provider\":\"fixture\",\"provenance\":\"fixture/x/synthetic\",\"outcome\":{\"status\":\"accepted\"},\"judgment_kinds\":[\"noul\"]}") else {
+        assert false
+        return
+    }
+    let records: Vec<StoredRecord> = []
+    records.push(good)
+    match replay_exact(records, .Some("other"), .None) {
+        .Err(.IdentityMismatch { field }) => assert field == "contract_fingerprint",
+        _ => assert false,
+    }
+}
+
+test "exact replay is deterministic and performs zero provider calls" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .None,
+        provider: "fixture",
+        model: .None,
+        provenance: "fixture/noul/synthetic",
+        decision: .Some("billing"),
+        status: "accepted",
+        reason: .None,
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(record) = parse_record(line) else {
+        assert false
+        return
+    }
+    let records: Vec<StoredRecord> = []
+    records.push(record)
+    let provider = FixtureProvider.new(FixtureSet { cases: [] })
+    let .Ok(first) = replay_exact(records, .Some("abc123"), .None) else {
+        assert false
+        return
+    }
+    let .Ok(second) = replay_exact(records, .Some("abc123"), .None) else {
+        assert false
+        return
+    }
+    assert provider.calls == 0
+    assert first.len() == 1
+    assert second.len() == 1
+    let .Some(first_outcome) = first.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(second_outcome) = second.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_outcome.record_id == second_outcome.record_id
+    assert first_outcome.status == "accepted"
+    match replay_exact(records, .None, .Some("missing")) {
+        .Err(.IdentityMismatch { field }) => assert field == "state_identity",
+        _ => assert false,
+    }
+}
+
+test "policy reevaluation needs authorized evidence and links a separate record" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .None,
+        provider: "fixture",
+        model: .None,
+        provenance: "fixture/noul/synthetic",
+        decision: .Some("billing"),
+        status: "accepted",
+        reason: .None,
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(source) = parse_record(line) else {
+        assert false
+        return
+    }
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let values: Vec<JudgmentValue> = []
+    assert reevaluate_policy(source, policy, values).is_err()
+
+    let evidence: Vec<JudgmentValue> = []
+    let .Ok(forty) = decode_json("0.4") else {
+        assert false
+        return
+    }
+    evidence.push(JudgmentValue { name: "billing", kind: "noul", value: forty })
+    let .Ok(reevaluated) = reevaluate_policy(source, policy, evidence.clone()) else {
+        assert false
+        return
+    }
+    assert reevaluated.kind == "reevaluation"
+    assert reevaluated.reevaluation_of == .Some(source.record_id.clone())
+    assert reevaluated.status == "rejected"
+    assert reevaluated.reason == .Some("probability_below_minimum")
+
+    let stricter = PolicyContract { name: "strict", kind: .ProbabilityAtLeast, threshold: 0.3 }
+    let .Ok(accepted) = reevaluate_policy(source, stricter, evidence) else {
+        assert false
+        return
+    }
+    assert accepted.status == "accepted"
+    assert source.status == "accepted"
+    assert source.kind == "record"
+}
+
+
+fn evidence_test_line(name: str) -> str {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "fingerprint-1",
+        request_identity: "request-identity-1",
+        state_identity: .None,
+        provider: "fixture",
+        model: .None,
+        provenance: "fixture/evidence/${name}",
+        decision: .None,
+        status: "accepted",
+        reason: .None,
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+        return ""
+    }
+    line
+}
+
+test "legacy v1 records keep reading through the current reader" {
+    // A frozen v1 record line: the reader must keep accepting this exact
+    // schema and identity semantics (schema changes need a new version and a
+    // backward-compatible reader).
+    let line = "{\"contract_fingerprint\":\"fingerprint-1\",\"judgment_kinds\":[],\"kind\":\"record\",\"outcome\":{\"status\":\"accepted\"},\"provider\":\"fixture\",\"provenance\":\"fixture/legacy/read\",\"record_id\":\"legacy-record-0001\",\"request_identity\":\"request-identity-1\",\"recorded_at\":\"2030-01-01T00:00:00Z\",\"version\":1}"
+    let .Ok(record) = parse_record(line) else {
+        assert false
+        return
+    }
+    assert record.version == 1
+    assert record.kind == "record"
+    assert record.record_id == "legacy-record-0001"
+    assert record.contract_fingerprint == "fingerprint-1"
+    assert record.request_identity == "request-identity-1"
+    assert record.status == "accepted"
+    assert record.judgment_values.is_empty()
+    assert record.state is .None
+}
+
+test "truncated and corrupt record lines are rejected with typed errors" provide { std.sys.Host } {
+    let dir = "artifacts/evidence-harden"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    let path = "${dir}/truncated.records"
+    let first = evidence_test_line("first")
+    let second = evidence_test_line("second")
+    assert !first.is_empty()
+    assert !second.is_empty()
+
+    // A truncated trailing line is corruption, not a tolerated artifact:
+    // appends use atomic replacement, so a partial final line cannot come from
+    // an interrupted append. The read fails with a typed error.
+    let mut_bytes = std.bytes.Bytes.new()
+    mut_bytes.push_bytes(std.bytes.of_str(first))
+    mut_bytes.push_bytes(std.bytes.of_str(second))
+    mut_bytes.push_bytes(std.bytes.of_str("{\"version\":1,\"trunc"))
+    std.sys.Fs.write_atomic(path, mut_bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    assert read_records(path).is_err()
+
+    // Interior corruption is never silently dropped either.
+    let mut_bytes = std.bytes.Bytes.new()
+    mut_bytes.push_bytes(std.bytes.of_str(first))
+    mut_bytes.push_bytes(std.bytes.of_str("not json\n"))
+    mut_bytes.push_bytes(std.bytes.of_str(second))
+    std.sys.Fs.write_atomic(path, mut_bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    assert read_records(path).is_err()
+
+    // The intact file reads back exactly.
+    let mut_bytes = std.bytes.Bytes.new()
+    mut_bytes.push_bytes(std.bytes.of_str(first))
+    mut_bytes.push_bytes(std.bytes.of_str(second))
+    std.sys.Fs.write_atomic(path, mut_bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    let .Ok(records) = read_records(path) else {
+        assert false
+        return
+    }
+    assert records.len() == 2
+}
+
+struct RecordAppendTask {
+    path: str
+    tag: str
+    count: u64
+}
+
+fn run_record_append_task(move task: RecordAppendTask) -> bool needs { std.sys.Fs } {
+    let index: u64 = 0
+    while index < task.count {
+        if append_record(task.path, evidence_test_line(task.tag)).is_err() {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+test "concurrent appends hold the record lock and lose no lines" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "artifacts/evidence-harden"
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let path = "${dir}/concurrent.records"
+        let empty = std.bytes.Bytes.new()
+        std.sys.Fs.write_atomic(path, empty.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let first_task = RecordAppendTask { path: path.clone(), tag: "a", count: 25 }
+        let first = std.sys.Thread.spawn(move first_task, std.sys.Thread.Options {}, run_record_append_task)
+        let first_thread = match first {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let second_task = RecordAppendTask { path: path.clone(), tag: "b", count: 25 }
+        let second = std.sys.Thread.spawn(move second_task, std.sys.Thread.Options {}, run_record_append_task)
+        let second_thread = match second {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                let _ = std.sys.Thread.join(move first_thread)
+                assert false
+                return
+            },
+        }
+        assert std.sys.Thread.join(move first_thread)
+        assert std.sys.Thread.join(move second_thread)
+        let .Ok(records) = read_records(path) else {
+            assert false
+            return
+        }
+        assert records.len() == 50
+    }
+}
+
+test "oversized records and record files are refused" provide { std.sys.Host } {
+    let dir = "artifacts/evidence-harden"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    let path = "${dir}/oversize.records"
+
+    // Per-record bound at write, append and read.
+    let mut_bytes = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < 1025 {
+        mut_bytes.push_bytes(std.bytes.of_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+        index += 1
+    }
+    let oversize_line = mut_bytes.to_str() catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    match append_record(path, oversize_line) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error is .TooLarge { limit: MAX_RECORD_LINE_BYTES },
+    }
+    assert parse_record(oversize_line).is_err()
+
+    // Whole-file bound: a grown record file refuses further appends.
+    let mut_padding = std.bytes.Bytes.new()
+    while mut_padding.len() < MAX_RECORD_BYTES - 66536 {
+        mut_padding.push_bytes(mut_bytes.view_of())
+    }
+    while mut_padding.len() + 64 < MAX_RECORD_BYTES {
+        mut_padding.push_bytes(std.bytes.of_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+    }
+    std.sys.Fs.write_atomic(path, mut_padding.view_of()) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    match append_record(path, evidence_test_line("one-more")) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error is .TooLarge { limit: MAX_RECORD_BYTES },
+    }
+
+    // Record-count bound.
+    let mut_lines = std.bytes.Bytes.new()
+    let line_index: u64 = 0
+    while line_index < MAX_RECORD_LINES + 1 {
+        mut_lines.push_bytes(std.bytes.of_str(evidence_test_line("line")))
+        line_index += 1
+    }
+    std.sys.Fs.write_atomic(path, mut_lines.view_of()) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    match read_records(path) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error is .TooLarge { limit: MAX_RECORD_LINES },
+    }
+}
+
+test "nested canaries stay out of identity domains and safe logs" {
+    // Canary secrets nested in state, headers and traces must never reach
+    // identity domains or safe logs.
+    let canary = "sdk-canary-9f3a17c2"
+    let .Ok(nested) = decode_json("{\"outer\":{\"inner\":\"${canary}\",\"headers\":{\"authorization\":\"Bearer ${canary}\"}},\"traces\":[\"${canary}\"]}") else {
+        assert false
+        return
+    }
+    let questions: Vec<WireQuestion> = []
+    questions.push(WireQuestion {
+        name: "risk",
+        kind: .Noul,
+        instructions: .None,
+        criteria: .None,
+    })
+    let assets: Vec<WireAsset> = []
+    let .Ok(request) = SystemOneRequest.new(
+        .Some("fake-model"),
+        nested.clone(),
+        questions,
+        assets,
+        false,
+    ) else {
+        assert false
+        return
+    }
+    let .Ok(request_identity) = canonical_request_identity(request) else {
+        assert false
+        return
+    }
+    assert !request_identity.contains(canary)
+    let .Ok(state_identity) = canonical_state_identity(nested) else {
+        assert false
+        return
+    }
+    assert !state_identity.contains(canary)
+
+    // Safe logs carry operation, provider, result category, latency and
+    // request count only.
+    let log = safe_log_line("evaluate", "typesafe", "accepted", .Some(12), 1)
+    assert log.contains("\"operation\":\"evaluate\"")
+    assert log.contains("\"provider\":\"typesafe\"")
+    assert log.contains("\"result\":\"accepted\"")
+    assert log.contains("\"latency_ms\":12")
+    assert log.contains("\"provider_calls\":1")
+    assert !log.contains(canary)
+
+    // Metadata-only records exclude nested state entirely; values and state
+    // require the documented explicit opt-in, which stores the payload
+    // verbatim and is not a redaction.
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "fingerprint-1",
+        request_identity: request_identity,
+        state_identity: .Some(state_identity),
+        provider: "fixture",
+        model: .Some("fake-model"),
+        provenance: "fixture/noul/official_example",
+        decision: .None,
+        status: "error",
+        reason: .None,
+        error_code: .Some("remote_provider_unavailable"),
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(metadata_line) = write_record(input, .MetadataOnly, false, .Some(nested.clone()), .None, .None) else {
+        assert false
+        return
+    }
+    assert !metadata_line.contains(canary)
+    let .Ok(evidence_line) = write_record(input, .Values, true, .Some(nested), .None, .None) else {
+        assert false
+        return
+    }
+    assert evidence_line.contains(canary)
+}

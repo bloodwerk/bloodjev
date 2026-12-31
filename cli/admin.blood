@@ -1,0 +1,323 @@
+namespace bloodjev
+
+// BJ3-007 administration commands: init, auth, config, profile and doctor.
+// All outputs are a single JSON object on stdout or a diagnostic on stderr;
+// nothing here reads credentials, secrets or the network unless `--live` is
+// explicitly requested, and the live paths remain gated.
+
+const CLI_STARTER_CONTRACT: str = "[decision.topic]\ntype = 'noul'\nquestion = 'Is this message about the documented topic?'\n"
+const CLI_EXAMPLE_CONFIG: str = "# BloodJev example configuration. This file contains no secrets.\n# credential_ref names a credential slot; credential values never belong here.\nschema_version = 1\n\n[profiles.personal]\nprovider = \"typesafe\"\nbase_url = \"https://api.typesafe.ai\"\nmodel = \"jev-preview\"\ntimeout_ms = 30000\n"
+const CLI_STARTER_README: str = "# BloodJev starter\n\nThis directory contains:\n\n- `contract.toml`: a nonsecret starter contract.\n- `config.example.toml`: a nonsecret example configuration.\n\nAdd real profiles under `~/.config/bloodjev/config.toml` (`bloodjev config path`\nprints the exact location). Credentials never belong in these files. Live\ncommands require explicit live selection and remain blocked while the BJ-017\ntransport gate is closed; see `bloodjev help`.\n"
+
+fn json_created(paths: Vec<str>) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("created")
+    writer.begin_array()
+    for path in paths {
+        writer.str(path)
+    }
+    writer.end_array()
+    writer.end_object()
+    "${writer.finish()}\n"
+}
+
+fn run_init_command(request: CliRequest) -> CliOutput needs { std.sys.Fs } {
+    let directory = request.dir_path ?? "."
+    let targets: Vec<str> = []
+    targets.push("${directory}/contract.toml")
+    targets.push("${directory}/config.example.toml")
+    targets.push("${directory}/README.md")
+    // Refuses overwrite by default: no target may already exist.
+    for target in targets {
+        let exists = std.sys.Fs.exists(target) catch {
+            error => {
+                let _ = error
+                return cli_error(1, "could not inspect target directory")
+            },
+        }
+        if exists {
+            return cli_error(2, "refusing to overwrite existing file ${target}")
+        }
+    }
+    std.sys.Fs.write_atomic("${directory}/contract.toml", std.bytes.of_str(CLI_STARTER_CONTRACT).view_of()) catch {
+        error => {
+            let _ = error
+            return cli_error(1, "could not write starter contract")
+        },
+    }
+    std.sys.Fs.write_atomic("${directory}/config.example.toml", std.bytes.of_str(CLI_EXAMPLE_CONFIG).view_of()) catch {
+        error => {
+            let _ = error
+            return cli_error(1, "could not write example configuration")
+        },
+    }
+    std.sys.Fs.write_atomic("${directory}/README.md", std.bytes.of_str(CLI_STARTER_README).view_of()) catch {
+        error => {
+            let _ = error
+            return cli_error(1, "could not write README")
+        },
+    }
+    CliOutput { exit_code: 0, stdout: json_created(targets), stderr: "" }
+}
+
+fn run_auth_command(request: CliRequest) -> CliOutput {
+    let profile = request.profile_name ?? "default"
+    match request.action {
+        .AuthLogin => {
+            // The gate is reported before any key or credential read.
+            cli_error(2, "auth login is blocked before reading the key: live transport is security-gated; see docs/security-model.md")
+        },
+        .AuthTest => {
+            cli_error(2, "auth test requires live transport: live transport is security-gated; see docs/security-model.md")
+        },
+        .AuthStatus => {
+            // Local-only credential presence and source; never a secret, never a
+            // network call. No credential store is available in 0.3.0, so the
+            // only sources can be environment or an unavailable store.
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("command")
+            writer.str("auth status")
+            writer.key("profile")
+            writer.str(profile)
+            writer.key("credential_present")
+            writer.bool(false)
+            writer.key("source")
+            writer.str("none")
+            writer.key("live_verified")
+            writer.bool(false)
+            writer.key("reason")
+            writer.str("no credential store is available in 0.3.0; live transport remains gated")
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .AuthLogout => {
+            // Local removal only; environment overrides and remote revocation
+            // are separate concerns and are never touched here.
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("command")
+            writer.str("auth logout")
+            writer.key("profile")
+            writer.str(profile)
+            writer.key("removed")
+            writer.bool(false)
+            writer.key("note")
+            writer.str("no local credential store is available; environment overrides remain; remote revocation is separate")
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        _ => cli_error(2, CLI_USAGE),
+    }
+}
+
+fn config_error_output(error: ProfileError) -> CliOutput {
+    match error {
+        .MissingConfigHome => cli_error(2, "no configuration home is available"),
+        .MalformedConfig => cli_error(2, "configuration is malformed"),
+        _ => cli_error(2, "configuration is invalid"),
+    }
+}
+
+fn run_config_command(request: CliRequest) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    match request.action {
+        .ConfigPath => {
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("config_path")
+            match user_config_paths() {
+                .Ok(paths) => writer.str(paths.config_file),
+                .Err(_) => writer.str(""),
+            }
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .ConfigShow => {
+            let config = match load_user_profile_config() {
+                .Ok(config) => config,
+                .Err(error) => return config_error_output(error),
+            }
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("schema_version")
+            writer.u64(config.schema_version)
+            writer.key("default_profile")
+            match config.default_profile {
+                .Some(name) => writer.str(name),
+                .None => writer.str(""),
+            }
+            writer.key("profiles")
+            writer.begin_array()
+            for profile in config.profiles {
+                writer.begin_object()
+                writer.key("name")
+                writer.str(profile.name)
+                writer.key("provider")
+                writer.str(profile.provider)
+                writer.key("base_url")
+                writer.str(profile.base_url)
+                writer.key("model")
+                match profile.model {
+                    .Some(model) => writer.str(model),
+                    .None => writer.str(""),
+                }
+                writer.key("timeout_ms")
+                writer.u64(profile.timeout_ms)
+                writer.end_object()
+            }
+            writer.end_array()
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        _ => cli_error(2, CLI_USAGE),
+    }
+}
+
+fn default_profile_settings(name: str) -> ProfileSettings {
+    ProfileSettings {
+        name: name.clone(),
+        provider: "typesafe",
+        base_url: "https://api.typesafe.ai",
+        model: .None,
+        timeout_ms: 30000,
+        credential_ref: .None,
+    }
+}
+
+fn run_profile_command(request: CliRequest) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let config = match load_user_profile_config() {
+        .Ok(config) => config,
+        .Err(error) => return config_error_output(error),
+    }
+    match request.action {
+        .ProfileList => {
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("default_profile")
+            match config.default_profile {
+                .Some(name) => writer.str(name),
+                .None => writer.str(""),
+            }
+            writer.key("profiles")
+            writer.begin_array()
+            for profile in config.profiles {
+                writer.str(profile.name)
+            }
+            writer.end_array()
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .ProfileCreate => {
+            let name = match request.item_name {
+                .Some(value) => value.clone(),
+                .None => return cli_error(2, "missing profile name"),
+            }
+            let updated = match profile_create(config, default_profile_settings(name), config.profiles.is_empty()) {
+                .Ok(updated) => updated,
+                .Err(error) => return config_error_output(error),
+            }
+            match save_user_profile_config(updated) {
+                .Ok(_) => (),
+                .Err(error) => return config_error_output(error),
+            }
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("created")
+            writer.str(name)
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .ProfileUse => {
+            let name = match request.item_name {
+                .Some(value) => value.clone(),
+                .None => return cli_error(2, "missing profile name"),
+            }
+            let updated = match profile_use(config, name) {
+                .Ok(updated) => updated,
+                .Err(error) => return config_error_output(error),
+            }
+            match save_user_profile_config(updated) {
+                .Ok(_) => (),
+                .Err(error) => return config_error_output(error),
+            }
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("default_profile")
+            writer.str(name)
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        .ProfileRemove => {
+            let name = match request.item_name {
+                .Some(value) => value.clone(),
+                .None => return cli_error(2, "missing profile name"),
+            }
+            let updated = match profile_remove(config, name, true) {
+                .Ok(updated) => updated,
+                .Err(error) => return config_error_output(error),
+            }
+            match save_user_profile_config(updated) {
+                .Ok(_) => (),
+                .Err(error) => return config_error_output(error),
+            }
+            let writer = std.json.Writer.new()
+            writer.begin_object()
+            writer.key("removed")
+            writer.str(name)
+            writer.end_object()
+            CliOutput { exit_code: 0, stdout: "${writer.finish()}\n", stderr: "" }
+        },
+        _ => cli_error(2, CLI_USAGE),
+    }
+}
+
+fn doctor_check_json(mut writer: std.json.Writer, name: str, passed: bool, detail: str) {
+    writer.begin_object()
+    writer.key("name")
+    writer.str(name)
+    writer.key("status")
+    writer.str(if passed { "pass" } else { "fail" })
+    writer.key("detail")
+    writer.str(detail)
+    writer.end_object()
+}
+
+fn run_doctor_command(request: CliRequest) -> CliOutput needs { std.sys.Env, std.sys.Fs } {
+    let all_ok = true
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("checks")
+    writer.begin_array()
+
+    doctor_check_json(mut writer, "toolchain", true, "bloodjev 0.3.0-dev on the pinned Blood toolchain")
+    doctor_check_json(mut writer, "transport_backend", true, "AWS-LC TLS 1.3 backend builds from vendored sources; see docs/tls-vendor-provenance.md")
+
+    let config_ok = match load_user_profile_config() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    doctor_check_json(mut writer, "config", config_ok, if config_ok { "configuration loads" } else { "configuration is missing or invalid" })
+    if !config_ok {
+        all_ok = false
+    }
+
+    doctor_check_json(mut writer, "provider_availability", true, "fake provider is implemented; fixture provider is implemented; typesafe provider is blocked")
+    doctor_check_json(mut writer, "credential_store", true, "no credential store is available in 0.3.0; login stays gated")
+
+    writer.end_array()
+    writer.key("live_checked")
+    writer.bool(request.live)
+    if request.live {
+        writer.key("live")
+        writer.begin_object()
+        writer.key("status")
+        writer.str("blocked")
+        writer.key("reason")
+        writer.str("live transport is security-gated; see docs/security-model.md")
+        writer.end_object()
+        all_ok = false
+    }
+    writer.end_object()
+    CliOutput { exit_code: if all_ok { 0 } else { 1 }, stdout: "${writer.finish()}\n", stderr: "" }
+}

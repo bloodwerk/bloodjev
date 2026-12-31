@@ -1,0 +1,101 @@
+namespace bloodjev
+@derive(Copy, Eq, Show)
+pub enum PrimitiveKind {
+    Noul,
+    Choice,
+    Score,
+    Box,
+    Bundle,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    TypeSafe,
+    SystemOne,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyKind {
+    Confidence,
+    ProbabilityAtLeast,
+    ProbabilityAtMost,
+}
+
+pub enum ContractError {
+    MalformedToml { line: u64, column: u64 },
+    MissingField { field: str },
+    UnknownField { field: str },
+    InvalidField { field: str },
+    InvalidContent { field: str },
+    UnsupportedSchema { schema: i64 },
+    UnsupportedFeature { feature: str },
+    FingerprintEncoding,
+}
+
+pub enum Content {
+    Null,
+    Bool { value: bool },
+    Integer { value: i64 },
+    Float { value: f64 },
+    String { value: str },
+    Array { items: Vec<Content> },
+    Object { fields: Vec<ContentField> },
+}
+
+pub struct ContentField {
+    pub key: str
+    pub value: Content
+}
+
+pub struct ChoiceOption {
+    pub label: str
+    pub description: Content
+}
+
+pub struct ProviderContract {
+    pub name: str
+    pub kind: ProviderKind
+    pub base_url: Option<str>
+    pub credential_env: Option<str>
+    pub model: Option<str>
+}
+
+pub struct PolicyContract {
+    pub name: str
+    pub kind: PolicyKind
+    pub threshold: f64
+}
+
+pub struct DecisionContract {
+    pub name: str
+    pub kind: PrimitiveKind
+    pub question: Content
+    pub true_value: Option<Content>
+    pub false_value: Option<Content>
+    pub options: Vec<ChoiceOption>
+    pub levels: Vec<Content>
+    pub model: Option<str>
+    pub provider: Option<str>
+    pub policy: Option<str>
+    pub children: Vec<DecisionContract>
+    pub state_schema: Option<Content>
+    pub state_include: Option<Vec<str>>
+}
+
+pub struct Contract {
+    pub schema: u64
+    pub default_provider: Option<str>
+    pub providers: Vec<ProviderContract>
+    pub policies: Vec<PolicyContract>
+    pub decisions: Vec<DecisionContract>
+}
+
+pub struct DecisionFingerprint {
+    pub name: str
+    pub fingerprint: str
+}
+
+pub struct CompiledContract {
+    pub contract: Contract
+    pub fingerprints: Vec<DecisionFingerprint>
+}

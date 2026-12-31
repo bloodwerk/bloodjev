@@ -1,0 +1,291 @@
+namespace bloodjev
+fn run_decide_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Fs } {
+    let compiled = match compile_contract(inputs.primary) {
+        .Err(error) => return contract_cli_error(error),
+        .Ok(compiled) => compiled,
+    }
+    let name = match request.decision_name {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing decision name"),
+    }
+    let provider_name = match request.provider {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing provider"),
+    }
+    if provider_name == "fake" {
+        if request.record_path is .Some(_) {
+            return cli_error(2, "--record is not supported with --provider fake")
+        }
+        return run_decide(compiled, name)
+    }
+    if provider_name == "typesafe" {
+        let .Some(live_decision) = find_decision(compiled.contract, name) else {
+            return cli_error(2, "unknown decision: ${name}")
+        }
+        let live_state = match resolve_cli_state(inputs, live_decision) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(2, message),
+        }
+        // The request build is checked first so contract and state usage errors
+        // keep their exact messages; the live send then runs through the facade,
+        // which fails closed behind the BJ-017 gate before any transport work.
+        match build_request(live_decision.clone(), live_state.clone(), request.model.clone()) {
+            .Ok(_) => (),
+            .Err(_) => return cli_error(2, "cannot build request from decision ${name}"),
+        }
+        let client = JevClient.with_transport(.Typesafe(TypesafeTransport { security_gate_passed: false }))
+        let options = EvalOptions { model: request.model.clone(), policy: .None }
+        if live_decision.kind is .Bundle {
+            match JevClient.evaluate_bundle(mut client, compiled.contract, name, live_state.clone(), options) {
+                .Err(.Transport(failure)) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_transport_unavailable", live_unavailable(failure)),
+                .Err(.Api { status, .. }) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_inference_failed", cli_error(1, "live inference failed (${api_status_label(status)})")),
+                .Err(_) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "request_build_failed", cli_error(2, "cannot build request from decision ${name}")),
+                .Ok(_) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_transport_unexpected", cli_error(1, "live transport returned an unexpected judgment")),
+            }
+        }
+        match JevClient.evaluate(mut client, compiled.contract, name, live_state.clone(), options) {
+            .Err(.Transport(failure)) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_transport_unavailable", live_unavailable(failure)),
+            .Err(.Api { status, .. }) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_inference_failed", cli_error(1, "live inference failed (${api_status_label(status)})")),
+            .Err(_) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "request_build_failed", cli_error(2, "cannot build request from decision ${name}")),
+            .Ok(_) => return attach_record_log(request, compiled, live_decision, live_state, "typesafe", "live_transport_unexpected", cli_error(1, "live transport returned an unexpected judgment")),
+        }
+    }
+    if provider_name != "fixture" {
+        return cli_error(2, "unknown provider: ${provider_name}")
+    }
+    let .Some(decision) = find_decision(compiled.contract, name) else {
+        return cli_error(2, "unknown decision: ${name}")
+    }
+    let capabilities = ProviderCapabilities {
+        noul: true,
+        choice: true,
+        score: true,
+        box: true,
+        max_choice_options: 255,
+        max_score_levels: 10,
+    }
+    match check_capabilities(capabilities, decision) {
+        .Err(_) => return cli_error(2, "decision requires capabilities beyond the documented protocol"),
+        .Ok(()) => (),
+    }
+    let state = match resolve_cli_state(inputs, decision) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(2, message),
+    }
+    let .Ok(wire_request) = build_request(decision.clone(), state.clone(), request.model.clone()) else {
+        return cli_error(2, "cannot build request from decision ${name}")
+    }
+    let root = decide_fixtures(request)
+    let .Ok(set) = load_fixture_set(root) else {
+        return cli_error(2, "cannot load fixtures from ${root}")
+    }
+    let provider = FixtureProvider.new(set)
+    let (provider, outcome) = fixture_evaluate(move provider, wire_request)
+    let evaluation = match outcome {
+        .Err(error) => {
+            let code = evaluation_error_code(error)
+            return attach_record_log(request, compiled, decision, state, "fixture", code, cli_error(1, code))
+        },
+        .Ok(evaluation) => evaluation,
+    }
+    if decision.kind is .Bundle {
+        let bindings: Vec<PolicyBinding> = []
+        let applied_policy: Option<PolicyContract> = .None
+        if decision.policy is .Some(policy_name) {
+            let .Some(policy) = find_policy(compiled.contract, policy_name) else {
+                return cli_error(2, "unknown policy: ${policy_name}")
+            }
+            applied_policy = .Some(policy.clone())
+            for child in decision.children {
+                bindings.push(PolicyBinding { name: child.name.clone(), policy: policy.clone() })
+            }
+        }
+        match evaluate_bundle_policy(evaluation.judgments, bindings) {
+            .Err(_) => cli_error(2, "policy is incompatible with the judgment type"),
+            .Ok(.Accepted(accepted)) => {
+                let log_line = match record_decide_result(request, compiled, decision, state, "fixture", .Some(evaluation.provenance.clone()), "accepted", .None, .None, accepted, applied_policy, provider.calls) {
+                    .Ok(line) => line,
+                    .Err(message) => return cli_error(1, message),
+                }
+                CliOutput {
+                    exit_code: 0,
+                    stdout: json_bundle_accepted(name, "fixture", evaluation.provenance, accepted, provider.calls),
+                    stderr: log_line,
+                }
+            },
+            .Ok(.Rejected(diagnostics)) => {
+                let log_line = match record_decide_result(request, compiled, decision, state, "fixture", .Some(evaluation.provenance.clone()), "rejected", .None, .None, evaluation.judgments, applied_policy, provider.calls) {
+                    .Ok(line) => line,
+                    .Err(message) => return cli_error(1, message),
+                }
+                CliOutput {
+                    exit_code: 3,
+                    stdout: json_bundle_rejected(name, "fixture", evaluation.provenance, diagnostics, provider.calls),
+                    stderr: log_line,
+                }
+            },
+        }
+    } else {
+        let .Some(judgment) = evaluation_find(evaluation, decision.name) else {
+            return cli_error(1, "no judgment for decision ${name}")
+        }
+        if decision.policy is .Some(policy_name) {
+            let .Some(policy) = find_policy(compiled.contract, policy_name) else {
+                return cli_error(2, "unknown policy: ${policy_name}")
+            }
+            match apply_policy(policy, judgment.clone()) {
+                .Err(_) => cli_error(2, "policy is incompatible with the judgment type"),
+                .Ok(.Accepted(accepted)) => {
+                    let entries: Vec<NamedJudgment> = []
+                    entries.push(NamedJudgment { name: name.clone(), judgment: accepted.clone() })
+                    let log_line = match record_decide_result(request, compiled, decision, state, "fixture", .Some(evaluation.provenance.clone()), "accepted", .None, .None, entries, .Some(policy), provider.calls) {
+                        .Ok(line) => line,
+                        .Err(message) => return cli_error(1, message),
+                    }
+                    CliOutput {
+                        exit_code: 0,
+                        stdout: json_accepted(name, "fixture", .Some(evaluation.provenance), accepted, provider.calls),
+                        stderr: log_line,
+                    }
+                },
+                .Ok(.Rejected(reason)) => {
+                    let entries: Vec<NamedJudgment> = []
+                    entries.push(NamedJudgment { name: name.clone(), judgment })
+                    let log_line = match record_decide_result(request, compiled, decision, state, "fixture", .Some(evaluation.provenance.clone()), "rejected", .Some(policy_rejection_code(reason)), .None, entries, .Some(policy), provider.calls) {
+                        .Ok(line) => line,
+                        .Err(message) => return cli_error(1, message),
+                    }
+                    CliOutput {
+                        exit_code: 3,
+                        stdout: json_rejected(name, "fixture", .Some(evaluation.provenance), reason, provider.calls),
+                        stderr: log_line,
+                    }
+                },
+            }
+        } else {
+            let entries: Vec<NamedJudgment> = []
+            entries.push(NamedJudgment { name: name.clone(), judgment: judgment.clone() })
+            let log_line = match record_decide_result(request, compiled, decision, state, "fixture", .Some(evaluation.provenance.clone()), "accepted", .None, .None, entries, .None, provider.calls) {
+                .Ok(line) => line,
+                .Err(message) => return cli_error(1, message),
+            }
+            CliOutput {
+                exit_code: 0,
+                stdout: json_accepted(name, "fixture", .Some(evaluation.provenance), judgment, provider.calls),
+                stderr: log_line,
+            }
+        }
+    }
+}
+
+
+// Explicit opt-in evidence recording (BJ3-010): nothing is persisted unless
+// `--record` names a file. The record stores judgment values in Values mode
+// (the documented replay and reevaluation tradeoff) and never stores raw state
+// or credentials; identity domains are digests. Returns the safe log line for
+// stderr, empty when not recording.
+fn record_decide_result(
+    request: CliRequest,
+    compiled: CompiledContract,
+    decision: DecisionContract,
+    state: std.json.Value,
+    provider: str,
+    provenance: Option<str>,
+    status: str,
+    reason: Option<str>,
+    error_code: Option<str>,
+    judgments: Vec<NamedJudgment>,
+    policy: Option<PolicyContract>,
+    call_count: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(path) = request.record_path else {
+        return .Ok("")
+    }
+    let .Ok(fingerprint) = decision_fingerprint(decision, compiled.contract.schema) else {
+        return .Err("cannot fingerprint decision for the evidence record")
+    }
+    let request_identity = match build_request(decision.clone(), state.clone(), request.model.clone()) {
+        .Ok(wire_request) => {
+            match canonical_request_identity(wire_request) {
+                .Ok(identity) => identity,
+                .Err(_) => return .Err("cannot identify request for the evidence record"),
+            }
+        },
+        .Err(_) => return .Err("cannot build request for the evidence record"),
+    }
+    let state_identity = match canonical_state_identity(state) {
+        .Ok(identity) => identity,
+        .Err(_) => return .Err("cannot identify state for the evidence record"),
+    }
+    let kinds: Vec<str> = []
+    let values: Vec<JudgmentValue> = []
+    for entry in judgments {
+        let kind = judgment_kind_name(entry.judgment)
+        kinds.push(kind.clone())
+        match judgment_value(entry.judgment) {
+            .Ok(value) => values.push(JudgmentValue { name: entry.name.clone(), kind, value }),
+            .Err(_) => return .Err("cannot encode judgment for the evidence record"),
+        }
+    }
+    let policy_record: Option<PolicyRecord> = match policy {
+        .Some(contract) => .Some(PolicyRecord {
+            name: contract.name.clone(),
+            kind: match contract.kind {
+                .Confidence => "confidence",
+                .ProbabilityAtLeast => "probability_at_least",
+                .ProbabilityAtMost => "probability_at_most",
+            },
+            threshold: contract.threshold,
+        }),
+        .None => .None,
+    }
+    let input = RecordInput {
+        contract_fingerprint: fingerprint,
+        request_identity,
+        state_identity: .Some(state_identity),
+        provider: provider.clone(),
+        model: match request.model { .Some(value) => .Some(value.clone()), .None => decision.model.clone() },
+        provenance: match provenance { .Some(value) => value.clone(), .None => "cli/decide" },
+        decision: .Some(decision.name.clone()),
+        status: status.clone(),
+        reason: reason.clone(),
+        error_code: error_code.clone(),
+        judgment_kinds: kinds,
+        judgment_values: values,
+        policy: policy_record,
+        usage: .None,
+    }
+    let line = match write_record(input, .Values, false, .None, .None, .None) {
+        .Ok(line) => line,
+        .Err(_) => return .Err("cannot write evidence record"),
+    }
+    match append_record(path, line) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("cannot append evidence record"),
+    }
+    .Ok(safe_log_line("decide", provider, status, .None, call_count))
+}
+
+fn attach_record_log(
+    request: CliRequest,
+    compiled: CompiledContract,
+    decision: DecisionContract,
+    state: std.json.Value,
+    provider: str,
+    error_code: str,
+    output: CliOutput,
+) -> CliOutput needs { std.sys.Fs } {
+    let empty: Vec<NamedJudgment> = []
+    match record_decide_result(request, compiled, decision, state, provider, .None, "error", .None, .Some(error_code.clone()), empty, .None, 0) {
+        .Err(message) => cli_error(1, message),
+        .Ok(log_line) => {
+            if log_line.is_empty() {
+                output
+            } else {
+                let stderr_text = "${output.stderr}${log_line}"
+                CliOutput { exit_code: output.exit_code, stdout: output.stdout.clone(), stderr: stderr_text }
+            }
+        },
+    }
+}
+

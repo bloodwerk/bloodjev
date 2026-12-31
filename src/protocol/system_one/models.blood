@@ -1,0 +1,84 @@
+namespace bloodjev
+// Distinguishes authentication, rate limit, request and server failures; the
+// 2xx range classifies as .None (not a failure).
+pub fn classify_api_status(status: u64) -> Option<ApiFailureKind> {
+    if status == 401 || status == 403 {
+        return .Some(.Authentication)
+    }
+    if status == 429 {
+        return .Some(.RateLimit)
+    }
+    if status >= 500 {
+        return .Some(.Server)
+    }
+    if status >= 400 {
+        return .Some(.ClientRequest)
+    }
+    .None
+}
+
+// Model discovery (BJ-019): documented GET /v1/models metadata only. Model IDs
+// are never guessed or substituted; absent usage metadata stays unknown.
+pub struct ModelCard {
+    pub name: str
+    pub description: str
+    pub release_date: str
+}
+
+pub fn decode_models_response(text: str) -> Result<Vec<ModelCard>, WireError> {
+    if text.len() > MAX_RESPONSE_BYTES {
+        return .Err(.BodyTooLarge { limit: MAX_RESPONSE_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(text) catch {
+        _ => return .Err(.MalformedJson),
+    }
+    check_depth(value, 1)?
+    let (keys, values) = as_object("models", value)?
+    let .Some(models_value) = object_get("models", keys, values, "models")? else {
+        return .Err(.MissingField { field: "models" })
+    }
+    let items = match models_value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "models" }),
+    }
+    let cards: Vec<ModelCard> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let (item_keys, item_values) = as_object("models[${index}]", items[index].clone())?
+        object_reject_unknown("models[${index}]", item_keys, ["name", "description", "release_date"])?
+        let .Some(name_value) = object_get("models[${index}]", item_keys, item_values, "name")? else {
+            return .Err(.MissingField { field: "models[${index}].name" })
+        }
+        let .Some(description_value) = object_get("models[${index}]", item_keys, item_values, "description")? else {
+            return .Err(.MissingField { field: "models[${index}].description" })
+        }
+        let .Some(release_value) = object_get("models[${index}]", item_keys, item_values, "release_date")? else {
+            return .Err(.MissingField { field: "models[${index}].release_date" })
+        }
+        let name = bounded_text("models[${index}].name", name_value)?
+        let description = match description_value {
+            .Str { value: rendered } => rendered.clone(),
+            _ => return .Err(.InvalidField { field: "models[${index}].description" }),
+        }
+        let release_date = match release_value {
+            .Str { value: rendered } => rendered.clone(),
+            _ => return .Err(.InvalidField { field: "models[${index}].release_date" }),
+        }
+        cards.push(ModelCard { name, description, release_date })
+        index += 1
+    }
+    .Ok(cards)
+}
+
+// The API requires body model and query model to match exactly when both are
+// supplied; BloodJev never falls back or substitutes a different model.
+pub fn model_selection_matches(body_model: Option<str>, query_model: Option<str>) -> Result<(), WireError> {
+    if body_model is .Some(body) {
+        if query_model is .Some(query) {
+            if body != query {
+                return .Err(.InvalidField { field: "model" })
+            }
+        }
+    }
+    .Ok(())
+}

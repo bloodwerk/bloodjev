@@ -1,0 +1,69 @@
+namespace bloodjev
+fn safe_record_path(path: str) -> bool {
+    !path.trim().is_empty() && !path.starts_with("/") && !path.contains("..") && !path.contains("\\")
+}
+
+// Locked read-append-replace: every append holds the record lock so concurrent
+// recorders never drop each other's lines. Atomic replacement prevents partial
+// reads; durability across power loss is not claimed (no fsync).
+pub fn append_record(path: str, line: str) -> Result<(), WireError> needs { std.sys.Fs } {
+    if !safe_record_path(path) {
+        return .Err(.PathNotAllowed { path: path.clone() })
+    }
+    if line.len() > MAX_RECORD_LINE_BYTES {
+        return .Err(.TooLarge { limit: MAX_RECORD_LINE_BYTES })
+    }
+    if !line.ends_with("\n") {
+        return .Err(.MalformedLine)
+    }
+    let result = std.sys.Fs.with_lock("${path}.lock", .Exclusive, {
+        || -> Result<(), WireError> {
+            let existing = std.sys.Fs.read_regular_bounded(path, MAX_RECORD_BYTES) catch {
+                std.sys.IoError { .. } => std.bytes.Bytes.new(),
+            }
+            let mut_bytes = std.bytes.Bytes.new()
+            mut_bytes.push_bytes(existing.view_of())
+            mut_bytes.push_bytes(std.bytes.of_str(line))
+            if mut_bytes.len() > MAX_RECORD_BYTES {
+                return .Err(.TooLarge { limit: MAX_RECORD_BYTES })
+            }
+            std.sys.Fs.write_atomic(path, mut_bytes.view_of()) catch {
+                _ => return .Err(.IoFailed),
+            }
+            .Ok(())
+        }
+    }) catch {
+        std.sys.IoError { .. } => .Err(.IoFailed),
+    }
+    result
+}
+
+// Strict, typed corruption handling: malformed or truncated lines fail with
+// the typed parse error instead of being silently dropped, so a record file is
+// either fully valid evidence or rejected as a whole.
+pub fn parse_records_text(text: str) -> Result<Vec<StoredRecord>, WireError> {
+    let records: Vec<StoredRecord> = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if records.len() >= MAX_RECORD_LINES {
+            return .Err(.TooLarge { limit: MAX_RECORD_LINES })
+        }
+        records.push(parse_record(line)?)
+    }
+    .Ok(records)
+}
+
+pub fn read_records(path: str) -> Result<Vec<StoredRecord>, WireError> needs { std.sys.Fs } {
+    if !safe_record_path(path) {
+        return .Err(.PathNotAllowed { path: path.clone() })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_RECORD_BYTES) catch {
+        _ => return .Err(.IoFailed),
+    }
+    let text = bytes.to_str() catch {
+        _ => return .Err(.MalformedLine),
+    }
+    parse_records_text(text)
+}
