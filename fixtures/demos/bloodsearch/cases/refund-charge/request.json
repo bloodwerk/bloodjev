@@ -1,0 +1,1 @@
+{"model":"jev-latest","state":"refund duplicate charge","questions":{"rel_d02-refunds":{"type":"noul","instructions":"Is document d02-refunds relevant to the query?"},"rank_d02-refunds":{"type":"score","instructions":"Rank how well document d02-refunds matches the query.","criteria":["marginal","relevant","highly"]}}}

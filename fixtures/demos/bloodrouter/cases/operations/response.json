@@ -1,0 +1,1 @@
+{"model":"jev-latest","answers":{"ambiguous":{"type":"noul","noul":0.03},"category":{"type":"choice","choice":"operations","confidence":0.88,"probabilities":{"billing":0.05,"engineering":0.1,"general":0.05,"operations":0.8}}},"usage":{"input_tokens":110,"output_tokens":10}}

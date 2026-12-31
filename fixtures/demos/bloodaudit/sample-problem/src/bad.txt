@@ -1,0 +1,7 @@
+source snippet: poor error handling
+
+fn run() {
+    let value = load()
+    use(value)
+    // errors are ignored
+}

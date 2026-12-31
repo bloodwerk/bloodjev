@@ -26,12 +26,14 @@ pub enum ImageFormat {
     Jpeg,
 }
 
+@derive(Copy)
 pub struct ImageInfo {
     pub format: ImageFormat
     pub width: u64
     pub height: u64
 }
 
+@derive(Copy)
 pub struct PixelRect {
     pub x: u64
     pub y: u64
@@ -208,9 +210,19 @@ pub fn render_overlay_svg(
     for box in boxes {
         let rect = box.rect
         let label = escape_svg_text(box.label)
-        content = "${content}<rect x=\"${rect.x}\" y=\"${rect.y}\" width=\"${rect.width}\" height=\"${rect.height}\" fill=\"none\" stroke=\"#d33\" stroke-width=\"2\"/><text x=\"${rect.x}\" y=\"${rect.y - 2}\" font-size=\"12\" fill=\"#d33\">${label}</text>"
+        let label_y = if rect.y > 2 { rect.y - 2 } else { 0 }
+        content = "${content}<rect x=\"${rect.x}\" y=\"${rect.y}\" width=\"${rect.width}\" height=\"${rect.height}\" fill=\"none\" stroke=\"#d33\" stroke-width=\"2\"/><text x=\"${rect.x}\" y=\"${label_y}\" font-size=\"12\" fill=\"#d33\">${label}</text>"
     }
     .Ok("${content}</svg>")
+}
+
+// Appends an escaped caption as SVG text before the closing tag. No model
+// output ever becomes markup: the caption is escaped like every other label.
+pub fn append_svg_caption(svg: str, caption: str, y: u64) -> str {
+    let escaped = escape_svg_text(caption)
+    let marker = "</svg>"
+    let at = svg.len() - marker.len()
+    "${svg[..at]}<text x=\"4\" y=\"${y}\" font-size=\"10\" fill=\"#ffffff\">${escaped}</text>${marker}"
 }
 
 fn safe_asset_path(path: str) -> bool {
@@ -350,8 +362,6 @@ test "oversized images are rejected before use" {
     for byte in padding {
         huge.push(byte)
     }
-    match inspect_image("png", huge.view_of()) {
-        .Err(.TooLarge { .. }) => (),
-        _ => assert false,
-    }
+    let outcome = inspect_image("png", huge.view_of())
+    assert outcome is .Err(.TooLarge { .. })
 }

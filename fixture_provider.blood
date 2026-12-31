@@ -214,13 +214,13 @@ pub fn fixture_send(move provider: FixtureProvider, request: SystemOneRequest) -
 }
 
 pub fn fixture_evaluate(move provider: FixtureProvider, request: SystemOneRequest) -> (FixtureProvider, Result<Evaluation, EvaluationError>) {
-    let (provider, outcome) = fixture_send(move provider, request)
+    let (restored, outcome) = fixture_send(move provider, request)
     match outcome {
-        .Err(error) => (provider, .Err(.Fixture(error))),
+        .Err(error) => (restored, .Err(.Fixture(error))),
         .Ok(case) => {
             let provenance = "fixture/${case.name}/${case.provenance}"
             let evaluated = evaluate_wire(request, case.response_text, provenance, 1)
-            (provider, evaluated)
+            (restored, evaluated)
         },
     }
 }

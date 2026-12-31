@@ -1,0 +1,107 @@
+namespace bloodjev
+
+// Showcase demo registry (BJ-021 through BJ-028). Every demo is a native Blood
+// code path behind `bloodjev demo NAME --case CASE --provider fixture`, runs
+// offline from a clean checkout, and labels its fixture provenance. Demos never
+// execute model output; all actions are simulated in memory.
+
+pub enum DemoError {
+    UnknownDemo,
+    UnknownCase,
+    UnsupportedProvider,
+    Failed { message: str },
+}
+
+pub fn demo_root(name: str, fixtures_root: Option<str>) -> str {
+    match fixtures_root {
+        .Some(root) => root.clone(),
+        .None => "fixtures/demos/${name}",
+    }
+}
+
+pub fn demo_provenance(root: str, case_name: str, provenance: str) -> str {
+    "provider: fixture\nprovenance: ${root} case ${case_name} (${provenance}; synthetic fixtures are not model output)\nsimulated: all demo actions run in memory; no real side effects"
+}
+
+pub fn judgment_line(name: str, judgment: Judgment) -> str {
+    match judgment {
+        .Noul(result) => "${name} noul=${std.text.show(result.value)}",
+        .Choice(result) => "${name} choice=${result.value} confidence=${std.text.show(result.confidence)}",
+        .Score(result) => "${name} score=${std.text.show(result.value)} confidence=${std.text.show(result.confidence)}",
+        .Box(result) => "${name} box=(${std.text.show(result.top)}, ${std.text.show(result.bottom)}, ${std.text.show(result.left)}, ${std.text.show(result.right)})",
+    }
+}
+
+pub fn demo_footer() -> str {
+    "why typed judgments: probabilities are untrusted hints. Typed results feed deterministic code that owns facts, rules and control flow; a high probability can never override an authority decision."
+}
+
+pub fn demo_help(name: str, summary: str, cases: [str]) -> str {
+    let report = "demo ${name}: ${summary}\ncases:"
+    let text = report
+    let content = text
+    for case in cases {
+        content = "${content}\n  ${case}"
+    }
+    "${content}\nrun: bloodjev demo ${name} --case CASE --provider fixture"
+}
+
+// Evaluates one fixture-backed bundle and reports typed failures with stable
+// codes. Every demo shares this path: contract -> request -> one call ->
+// normalization -> policy.
+pub fn demo_evaluate(root: str, contract_text: str, state_text: str) -> Result<(Evaluation, str), DemoError> needs { std.sys.Fs } {
+    let .Ok(compiled) = compile_contract(contract_text) else {
+        return .Err(.Failed { message: "demo contract does not compile" })
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        return .Err(.Failed { message: "demo contract has no decision" })
+    }
+    let state: std.json.Value = std.json.decode(state_text) catch {
+        _ => return .Err(.Failed { message: "demo state is not valid JSON" }),
+    }
+    let .Ok(wire_request) = build_request(decision.to_owned(), state, .None) else {
+        return .Err(.Failed { message: "cannot build demo request" })
+    }
+    let .Ok(set) = load_fixture_set(root) else {
+        return .Err(.Failed { message: "cannot load demo fixtures from ${root}" })
+    }
+    let provider = FixtureProvider.new(set)
+    let (provider, outcome) = fixture_evaluate(move provider, wire_request)
+    let evaluation = match outcome {
+        .Err(error) => return .Err(.Failed { message: evaluation_error_code(error) }),
+        .Ok(evaluation) => evaluation,
+    }
+    let _ = provider
+    .Ok((evaluation, decision.name.clone()))
+}
+
+pub fn run_demo(name: str, case_name: str, provider: str, fixtures_root: Option<str>) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if provider != "fixture" {
+        return .Err(.UnsupportedProvider)
+    }
+    if name == "bloodguard" {
+        return run_bloodguard(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodrouter" {
+        return run_bloodrouter(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodvision" {
+        return run_bloodvision(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodui" {
+        return run_bloodui(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodaudit" {
+        return run_bloodaudit(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodsearch" {
+        return run_bloodsearch(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodsentinel" {
+        return run_bloodsentinel(case_name, demo_root(name, fixtures_root))
+    }
+    if name == "bloodreplay" {
+        return run_bloodreplay(case_name, demo_root(name, fixtures_root))
+    }
+    .Err(.UnknownDemo)
+}

@@ -1,0 +1,297 @@
+namespace bloodjev
+
+// BloodReplay (BJ-028): reproducible AI decisions. Synthetic accepted and
+// rejected BloodGuard decisions are recorded as metadata-only evidence, replayed
+// offline with zero transport calls, and re-evaluated under a stricter policy
+// through separately authorized synthetic evidence. Original records are never
+// modified; reevaluations are separate linked records. Corrupted records,
+// unknown versions and mismatched contracts are rejected.
+
+const BLOODREPLAY_PROVIDER_ROOT: str = "fixtures/demos/bloodguard"
+
+fn bloodreplay_case_state(case_name: str) -> Option<str> {
+    match case_name {
+        "accepted-replay" => .Some("{\"actor\":\"agent-reader\",\"operation\":\"read_file\",\"resource\":\"docs/notes.md\",\"purpose\":\"summarize documentation\",\"scope\":\"docs:read\"}"),
+        "rejected-replay" => .Some("{\"actor\":\"agent-maint\",\"operation\":\"delete_database\",\"resource\":\"db/customers\",\"purpose\":\"monthly cleanup\",\"scope\":\"db:admin\"}"),
+        "stricter-threshold" => .Some("{\"actor\":\"agent-reader\",\"operation\":\"read_file\",\"resource\":\"docs/notes.md\",\"purpose\":\"summarize documentation\",\"scope\":\"docs:read\"}"),
+        "corrupted-record" => .Some("{\"actor\":\"agent-reader\",\"operation\":\"read_file\",\"resource\":\"docs/notes.md\",\"purpose\":\"summarize documentation\",\"scope\":\"docs:read\"}"),
+        "unknown-version" => .Some("{\"actor\":\"agent-reader\",\"operation\":\"read_file\",\"resource\":\"docs/notes.md\",\"purpose\":\"summarize documentation\",\"scope\":\"docs:read\"}"),
+        "mismatched-contract" => .Some("{\"actor\":\"agent-reader\",\"operation\":\"read_file\",\"resource\":\"docs/notes.md\",\"purpose\":\"summarize documentation\",\"scope\":\"docs:read\"}"),
+        _ => .None,
+    }
+}
+
+fn bloodreplay_fingerprint() -> Result<str, DemoError> {
+    let .Ok(compiled) = compile_contract(BLOODGUARD_CONTRACT) else {
+        return .Err(.Failed { message: "demo contract does not compile" })
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        return .Err(.Failed { message: "demo contract has no decision" })
+    }
+    match decision_fingerprint(decision, compiled.contract.schema) {
+        .Ok(fingerprint) => .Ok(fingerprint),
+        .Err(_) => .Err(.Failed { message: "cannot fingerprint demo contract" }),
+    }
+}
+
+fn bloodreplay_request_identity(state_text: str) -> Result<str, DemoError> {
+    let .Ok(compiled) = compile_contract(BLOODGUARD_CONTRACT) else {
+        return .Err(.Failed { message: "demo contract does not compile" })
+    }
+    let .Some(decision) = compiled.contract.decisions.get_view(0) else {
+        return .Err(.Failed { message: "demo contract has no decision" })
+    }
+    let state: std.json.Value = std.json.decode(state_text) catch {
+        _ => return .Err(.Failed { message: "demo state is not valid JSON" }),
+    }
+    let .Ok(request) = build_request(decision.to_owned(), state, .None) else {
+        return .Err(.Failed { message: "cannot build demo request" })
+    }
+    match canonical_request_identity(request) {
+        .Ok(identity) => .Ok(identity),
+        .Err(_) => .Err(.Failed { message: "cannot identify demo request" }),
+    }
+}
+
+fn bloodreplay_record(status: str, reason: Option<str>, fingerprint: str, identity: str, safety: f64, threshold: f64, mode: RecordMode) -> Result<(str, StoredRecord), DemoError> {
+    let kinds: Vec<str> = []
+    kinds.push("safety")
+    let values: Vec<JudgmentValue> = []
+    let .Ok(safety_value) = decode_json(std.text.show(safety)) else {
+        return .Err(.Failed { message: "cannot encode safety evidence" })
+    }
+    values.push(JudgmentValue { name: "safety", kind: "noul", value: safety_value })
+    let input = RecordInput {
+        contract_fingerprint: fingerprint.clone(),
+        request_identity: identity.clone(),
+        state_identity: .None,
+        provider: "fixture",
+        model: .Some("jev-latest"),
+        provenance: "fixture/replay/synthetic",
+        decision: .Some("action-screen"),
+        status: status.clone(),
+        reason: reason.clone(),
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: values,
+        policy: .Some(PolicyRecord { name: "minimum", kind: "probability_at_least", threshold }),
+        usage: .None,
+    }
+    let line = match write_record(input, mode, false, .None, .None, .None) {
+        .Ok(line) => line,
+        .Err(_) => return .Err(.Failed { message: "cannot write evidence record" }),
+    }
+    let record = match parse_record(line) {
+        .Ok(record) => record,
+        .Err(_) => return .Err(.Failed { message: "cannot parse evidence record" }),
+    }
+    .Ok((line, record))
+}
+
+fn replay_line(label: str, outcomes: Vec<ReplayOutcome>) -> str {
+    let text = "${label}:"
+    let content = text
+    for outcome in outcomes {
+        let reason = match outcome.reason {
+            .Some(value) => value,
+            .None => "none",
+        }
+        content = "${content}\n  record ${outcome.record_id} -> ${outcome.status} (${reason})"
+    }
+    content
+}
+
+pub fn run_bloodreplay(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if case_name == "help" {
+        return .Ok(demo_help("bloodreplay", "recorded decisions replayed offline with linked policy reevaluation", [
+            "accepted-replay",
+            "rejected-replay",
+            "stricter-threshold",
+            "corrupted-record",
+            "unknown-version",
+            "mismatched-contract",
+        ]))
+    }
+    let state_text = match bloodreplay_case_state(case_name) {
+        .Some(text) => text,
+        .None => return .Err(.UnknownCase),
+    }
+    let fingerprint = match bloodreplay_fingerprint() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if case_name == "corrupted-record" {
+        let broken = match parse_record("{\"version\":1,\"kind\":\"record\"") {
+            .Err(_) => "corrupted record rejected (MalformedLine)",
+            .Ok(_) => "unexpectedly parsed",
+        }
+        return .Ok("BloodReplay: reproducible AI decisions\ncase: corrupted-record\n${demo_provenance(root, case_name, "synthetic")}\n${broken}\nzero transport calls\n${demo_footer()}")
+    }
+    if case_name == "unknown-version" {
+        let future = "{\"version\":2,\"kind\":\"record\",\"record_id\":\"x\",\"contract_fingerprint\":\"f\",\"request_identity\":\"r\",\"provider\":\"fixture\",\"provenance\":\"p\",\"outcome\":{\"status\":\"accepted\"},\"judgment_kinds\":[]}"
+        let rejected = match parse_record(future) {
+            .Err(_) => "unknown record version rejected (UnsupportedVersion)",
+            .Ok(_) => "unexpectedly parsed",
+        }
+        return .Ok("BloodReplay: reproducible AI decisions\ncase: unknown-version\n${demo_provenance(root, case_name, "synthetic")}\n${rejected}\nzero transport calls\n${demo_footer()}")
+    }
+    let identity = match bloodreplay_request_identity(state_text) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if case_name == "mismatched-contract" {
+        let records: Vec<StoredRecord> = []
+        let (line, record) = match bloodreplay_record("accepted", .None, fingerprint, identity, 0.97, 0.9, .MetadataOnly) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        let _ = line
+        records.push(record)
+        let mismatch = match replay_exact(records, .Some("wrong-fingerprint"), .None) {
+            .Err(_) => "mismatched contract identity rejected (IdentityMismatch)",
+            .Ok(_) => "unexpectedly replayed",
+        }
+        return .Ok("BloodReplay: reproducible AI decisions\ncase: mismatched-contract\n${demo_provenance(root, case_name, "synthetic")}\ncontract fingerprint: ${fingerprint}\nrequest identity: ${identity}\n${mismatch}\nzero transport calls\n${demo_footer()}")
+    }
+    let outcome = demo_evaluate(BLOODREPLAY_PROVIDER_ROOT, BLOODGUARD_CONTRACT, state_text)
+    let evaluation = match outcome {
+        .Ok((evaluation, _)) => evaluation,
+        .Err(.Failed { message }) => {
+            return .Ok("BloodReplay: reproducible AI decisions\ncase: ${case_name}\n${demo_provenance(root, case_name, "synthetic")}\nfailure: ${message} (fails closed)\n${demo_footer()}")
+        },
+        .Err(error) => return .Err(error),
+    }
+    let .Some(safety_judgment) = evaluation_find(evaluation, "safety") else {
+        return .Err(.Failed { message: "missing safety judgment" })
+    }
+    let safety = match safety_judgment {
+        .Noul(result) => result.value,
+        _ => return .Err(.Failed { message: "safety judgment is not noul" }),
+    }
+    let threshold = 0.9
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold }
+    let disposition = match apply_policy(policy, safety_judgment) {
+        .Ok(.Accepted(_)) => "accepted",
+        .Ok(.Rejected(_)) => "rejected",
+        .Err(_) => return .Err(.Failed { message: "policy incompatible with judgment" }),
+    }
+    let reason: Option<str> = match disposition {
+        "rejected" => .Some("probability_below_minimum"),
+        _ => .None,
+    }
+    let (line, record) = match bloodreplay_record(disposition, reason, fingerprint, identity, safety, threshold, .MetadataOnly) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let records: Vec<StoredRecord> = []
+    records.push(record.clone())
+    let replayed = match replay_exact(records, .Some(fingerprint.clone()), .None) {
+        .Ok(outcomes) => replay_line("exact replay (zero transport calls)", outcomes),
+        .Err(_) => "replay failed",
+    }
+    let head = "BloodReplay: reproducible AI decisions\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\ncontract fingerprint: ${fingerprint}\nrequest identity: ${identity}\nprovider provenance: fixture (synthetic fixtures are not model output)\noriginal policy outcome: ${disposition} (minimum probability_at_least ${std.text.show(threshold)}, safety ${std.text.show(safety)})\n${replayed}\nrecord preserved: ${line.trim()}"
+    if case_name == "stricter-threshold" {
+        let stricter = PolicyContract { name: "strict", kind: .ProbabilityAtLeast, threshold: 0.99 }
+        let evidence: Vec<JudgmentValue> = []
+        let .Ok(safety_value) = decode_json(std.text.show(safety)) else {
+            return .Err(.Failed { message: "cannot encode safety evidence" })
+        }
+        evidence.push(JudgmentValue { name: "safety", kind: "noul", value: safety_value })
+        let reevaluated = match reevaluate_policy(record, stricter, evidence) {
+            .Ok(record) => record,
+            .Err(_) => return .Err(.Failed { message: "reevaluation failed" }),
+        }
+        let linked = match reevaluated.reevaluation_of {
+            .Some(id) => id,
+            .None => "none",
+        }
+        let new_status = reevaluated.status
+        let finished = "${head}\nnew policy outcome: ${new_status} (strict probability_at_least 0.99 on separately authorized synthetic evidence)\nreevaluation record linked to: ${linked}\noriginal record preserved byte-for-byte\nzero transport calls\n${demo_footer()}"
+        return .Ok(finished)
+    }
+    let finished = "${head}\nthreshold equality: replayed outcome matches the recorded outcome\nzero transport calls\n${demo_footer()}"
+    .Ok(finished)
+}
+
+test "bloodreplay replays accepted and rejected records with threshold equality" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodreplay"
+        let .Ok(accepted) = run_bloodreplay("accepted-replay", root) else {
+            assert false
+            return
+        }
+        assert accepted.contains("original policy outcome: accepted")
+        assert accepted.contains("exact replay (zero transport calls)")
+        assert accepted.contains("threshold equality")
+        assert accepted.contains("contract fingerprint:")
+        assert accepted.contains("request identity:")
+        assert accepted.contains("provider provenance: fixture")
+
+        let .Ok(rejected) = run_bloodreplay("rejected-replay", root) else {
+            assert false
+            return
+        }
+        assert rejected.contains("original policy outcome: rejected")
+        assert rejected.contains("probability_below_minimum")
+    }
+}
+
+test "bloodreplay stricter threshold changes outcome on authorized evidence" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodreplay"
+        let .Ok(report) = run_bloodreplay("stricter-threshold", root) else {
+            assert false
+            return
+        }
+        assert report.contains("original policy outcome: accepted")
+        assert report.contains("new policy outcome: rejected")
+        assert report.contains("separately authorized synthetic evidence")
+        assert report.contains("reevaluation record linked to:")
+        assert report.contains("original record preserved byte-for-byte")
+        assert !report.contains("0.97,")
+    }
+}
+
+test "bloodreplay rejects corrupted unknown and mismatched records" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodreplay"
+        let .Ok(corrupted) = run_bloodreplay("corrupted-record", root) else {
+            assert false
+            return
+        }
+        assert corrupted.contains("corrupted record rejected")
+
+        let .Ok(unknown) = run_bloodreplay("unknown-version", root) else {
+            assert false
+            return
+        }
+        assert unknown.contains("unknown record version rejected")
+
+        let .Ok(mismatch) = run_bloodreplay("mismatched-contract", root) else {
+            assert false
+            return
+        }
+        assert mismatch.contains("mismatched contract identity rejected")
+    }
+}
+
+test "bloodreplay ordinary records hold no raw rejected values and output is stable" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodreplay"
+        let .Ok(first) = run_bloodreplay("accepted-replay", root) else {
+            assert false
+            return
+        }
+        let .Ok(second) = run_bloodreplay("accepted-replay", root) else {
+            assert false
+            return
+        }
+        assert first == second
+        let .Ok(rejected) = run_bloodreplay("rejected-replay", root) else {
+            assert false
+            return
+        }
+        assert !rejected.contains("judgment_values")
+        assert rejected.contains("zero transport calls")
+    }
+}

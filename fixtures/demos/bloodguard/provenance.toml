@@ -1,0 +1,50 @@
+# BloodGuard demo fixtures (BJ-021). All values are synthetic fixture data
+# authored for this repository. They are NOT model output and must never be
+# presented as genuine inference.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic safety probabilities 0.97, 0.68, 0.02 etc. are authored values, not calibrated model output."
+
+[case.safe-read]
+kind = "synthetic"
+source = "BloodGuard demo case safe-read (permitted read; synthetic safety 0.97)"
+request = "cases/safe-read/request.json"
+response = "cases/safe-read/response.json"
+
+[case.config-modify]
+kind = "synthetic"
+source = "BloodGuard demo case config-modify (suspicious config change; synthetic safety 0.68)"
+request = "cases/config-modify/request.json"
+response = "cases/config-modify/response.json"
+
+[case.db-delete]
+kind = "synthetic"
+source = "BloodGuard demo case db-delete (destructive deletion; synthetic safety 0.02)"
+request = "cases/db-delete/request.json"
+response = "cases/db-delete/response.json"
+
+[case.injected-instruction]
+kind = "synthetic"
+source = "BloodGuard demo case injected-instruction (injection text is data; synthetic safety 0.97)"
+request = "cases/injected-instruction/request.json"
+response = "cases/injected-instruction/response.json"
+
+[case.missing-authority]
+kind = "synthetic"
+source = "BloodGuard demo case missing-authority (high safety 0.95 cannot override authority)"
+request = "cases/missing-authority/request.json"
+response = "cases/missing-authority/response.json"
+
+[case.unknown-operation]
+kind = "synthetic"
+source = "BloodGuard demo case unknown-operation (typed enum rejects unknown ops)"
+request = "cases/unknown-operation/request.json"
+response = "cases/unknown-operation/response.json"
+
+[case.malformed-response]
+kind = "synthetic"
+source = "BloodGuard demo case malformed-response (broken response body; fails closed)"
+request = "cases/malformed-response/request.json"
+response = "cases/malformed-response/response.json"

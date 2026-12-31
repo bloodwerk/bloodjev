@@ -1,0 +1,1 @@
+{"model":"jev-latest","answers":{"clear":{"type":"noul","noul":0.05},"intent":{"type":"choice","choice":"leave","confidence":0.88,"probabilities":{"equipment":0.05,"leave":0.88,"travel":0.02,"unknown":0.05}}},"usage":{"input_tokens":100,"output_tokens":8}}

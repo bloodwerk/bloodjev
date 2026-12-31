@@ -1,0 +1,26 @@
+# BloodAudit demo fixtures (BJ-025). All semantic values are synthetic fixture
+# data authored for this repository. They are NOT model output. Deterministic
+# findings come only from the sample's recorded diagnostics.json.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic scores are authored values, not model output."
+
+[case.clean-sample]
+kind = "synthetic"
+source = "BloodAudit case clean-sample (synthetic clean sample)"
+request = "cases/clean-sample/request.json"
+response = "cases/clean-sample/response.json"
+
+[case.problem-sample]
+kind = "synthetic"
+source = "BloodAudit case problem-sample (synthetic problematic sample)"
+request = "cases/problem-sample/request.json"
+response = "cases/problem-sample/response.json"
+
+[case.low-confidence]
+kind = "synthetic"
+source = "BloodAudit case low-confidence (uncertain semantic observations)"
+request = "cases/low-confidence/request.json"
+response = "cases/low-confidence/response.json"

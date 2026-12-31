@@ -32,6 +32,14 @@ pub enum WireError {
     InvalidAsset { asset: str },
     AssetTooLarge { asset: str, limit: u64 },
     UnsupportedState,
+    MalformedLine,
+    UnsupportedVersion { version: u64 },
+    IdentityMismatch { field: str },
+    EvidenceRequired,
+    UnsupportedJudgment,
+    TooLarge { limit: u64 },
+    IoFailed,
+    PathNotAllowed { path: str },
 }
 
 @derive(Copy, Eq, Show)
@@ -1386,7 +1394,7 @@ priv fn read_fixture(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(text)
 }
 
-fn canonical_of_text(text: str) -> Result<str, WireError> {
+priv fn canonical_of_text(text: str) -> Result<str, WireError> {
     let value: std.json.Value = std.json.decode(text) catch {
         _ => return .Err(.MalformedJson),
     }

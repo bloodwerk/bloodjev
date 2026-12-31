@@ -1,0 +1,62 @@
+# BloodUI demo fixtures (BJ-024). All values are synthetic fixture data
+# authored for this repository. They are NOT model output. Field values in
+# state are known synthetic request data, never model-extracted fields.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic confidences are authored values, not calibrated model output."
+
+[case.travel]
+kind = "synthetic"
+source = "BloodUI case travel (synthetic intent travel, confidence 0.9)"
+request = "cases/travel/request.json"
+response = "cases/travel/response.json"
+
+[case.equipment]
+kind = "synthetic"
+source = "BloodUI case equipment (synthetic)"
+request = "cases/equipment/request.json"
+response = "cases/equipment/response.json"
+
+[case.leave]
+kind = "synthetic"
+source = "BloodUI case leave (synthetic)"
+request = "cases/leave/request.json"
+response = "cases/leave/response.json"
+
+[case.unknown]
+kind = "synthetic"
+source = "BloodUI case unknown (non-privileged notice)"
+request = "cases/unknown/request.json"
+response = "cases/unknown/response.json"
+
+[case.ambiguous]
+kind = "synthetic"
+source = "BloodUI case ambiguous (review path)"
+request = "cases/ambiguous/request.json"
+response = "cases/ambiguous/response.json"
+
+[case.low-confidence]
+kind = "synthetic"
+source = "BloodUI case low-confidence (rejected classification never selects a privileged interface)"
+request = "cases/low-confidence/request.json"
+response = "cases/low-confidence/response.json"
+
+[case.missing-data]
+kind = "synthetic"
+source = "BloodUI case missing-data (independent field validation)"
+request = "cases/missing-data/request.json"
+response = "cases/missing-data/response.json"
+
+[case.malicious-markup]
+kind = "synthetic"
+source = "BloodUI case malicious-markup (hostile field text is escaped)"
+request = "cases/malicious-markup/request.json"
+response = "cases/malicious-markup/response.json"
+
+[case.invalid-transition]
+kind = "synthetic"
+source = "BloodUI case invalid-transition (invalid date refuses submit)"
+request = "cases/invalid-transition/request.json"
+response = "cases/invalid-transition/response.json"

@@ -1,0 +1,1 @@
+{"model":"jev-latest","state":"ship a package tracking number","questions":{"rel_d09-packaging":{"type":"noul","instructions":"Is document d09-packaging relevant to the query?"},"rank_d09-packaging":{"type":"score","instructions":"Rank how well document d09-packaging matches the query.","criteria":["marginal","relevant","highly"]}}}

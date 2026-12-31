@@ -377,7 +377,7 @@ fn schema_type_name(value: std.json.Value) -> str {
         .Bool { .. } => "boolean",
         .Number { value: number } => {
             let parsed = std.num.parse_f64(number.text) catch {
-                _ => return "invalid",
+                std.Malformed { .. } => return "invalid",
             }
             if parsed > 9000000000000000000.0 || parsed < -9000000000000000000.0 {
                 return "number"
@@ -536,11 +536,15 @@ fn check_schema_value(schema: std.json.Value, depth: u64) -> Result<(), StateErr
 }
 
 fn json_equal(left: std.json.Value, right: std.json.Value) -> bool {
-    let left_text = canonical_json(left) catch {
-        _ => return false,
+    let left_result = canonical_json(left)
+    let right_result = canonical_json(right)
+    let left_text = match left_result {
+        .Ok(text) => text,
+        .Err(_) => return false,
     }
-    let right_text = canonical_json(right) catch {
-        _ => return false,
+    let right_text = match right_result {
+        .Ok(text) => text,
+        .Err(_) => return false,
     }
     left_text == right_text
 }

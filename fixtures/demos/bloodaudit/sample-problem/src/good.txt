@@ -1,0 +1,6 @@
+source snippet: explicit error handling
+
+fn run() {
+    let value = load() else { return }
+    use(value)
+}

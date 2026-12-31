@@ -183,3 +183,20 @@ Remaining blockers and deferred scope are explicit: live TypeSafe and Liquid rem
 ## MVP outcome
 
 BloodJev delivers the accepted offline-first subset with native Blood code, deterministic fingerprints, typed results, policy gates, fake execution, and a JSON CLI. Compatibility gaps remain visible and are not represented as full PyJev parity. TypeSafe and Liquid are explicitly unavailable, and work beyond the BJ-011 boundary is deferred.
+
+## 0.2.0 current results (BJ-012..BJ-029, 2026-12-30)
+
+Historical MVP evidence above is unchanged. The 0.2.0 milestone adds the System One codec, Box and bundles, typed state, recording/replay, an additive CLI and eight native demos, all verified on Linux x86_64 with Blood 0.0.28 (Taskledger run-0002):
+
+- `blood check`: passed.
+- VM tests: 130 passed, 0 failed, 0 skipped.
+- Native tests: 130 passed, 0 failed.
+- `blood lint`: 0 findings.
+- Native build: passed; CLI subprocess coverage confirmed fixture decide output, blocked live provider with zero network calls, replay identity verification and demo dispatch (checks check-0001..check-0026).
+- Upstream fingerprint goldens for schema 1/2, Box and Bundle match pinned PyJev v0.2.1 semantics.
+
+Compatibility notes for 0.2.0:
+
+- One assertion inside the 0.1.0 test `contract validation rejects unknown fields, unsupported state, and primitives` was updated: box and bundle contracts are now implemented (BJ-015), so the test asserts a different invalid shape. All other assertions of that test and all 0.1.0 fingerprint fixtures are byte-identical. A second assertion (`state_schema = true`) moved from rejected to accepted when BJ-016 implemented pinned PyJev state semantics; it now asserts `state_schema = 5` is rejected instead.
+- `decide --provider fake` output shapes and exit codes are unchanged.
+- Live TypeSafe remains unavailable (security gate, docs/security-model.md); Liquid parity remains deferred. Upstream PyJev pytest suites remain unrun (pytest unavailable), so PyJev behavioral parity is claimed only against the pinned fixtures and goldens cited above.

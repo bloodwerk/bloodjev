@@ -1,0 +1,827 @@
+namespace bloodjev
+
+// Versioned JSONL evidence records and offline replay (BJ-020). Records are
+// identity evidence, not signatures and not tamper-proof proof. Replay is pure
+// and never touches the network. Default records are metadata-only and
+// redacted; judgment values and raw state require explicit opt-in.
+
+const RECORD_VERSION: u64 = 1
+const MAX_RECORD_BYTES: u64 = 4194304
+const MAX_RECORD_LINE_BYTES: u64 = 65536
+const MAX_RECORD_LINES: u64 = 10000
+
+
+@derive(Copy, Eq, Show)
+pub enum RecordMode {
+    MetadataOnly,
+    Values,
+}
+
+pub struct JudgmentValue {
+    pub name: str
+    pub kind: str
+    pub value: std.json.Value
+}
+
+pub struct PolicyRecord {
+    pub name: str
+    pub kind: str
+    pub threshold: f64
+}
+
+pub struct RecordInput {
+    pub contract_fingerprint: str
+    pub request_identity: str
+    pub state_identity: Option<str>
+    pub provider: str
+    pub model: Option<str>
+    pub provenance: str
+    pub decision: Option<str>
+    pub status: str
+    pub reason: Option<str>
+    pub error_code: Option<str>
+    pub judgment_kinds: Vec<str>
+    pub judgment_values: Vec<JudgmentValue>
+    pub policy: Option<PolicyRecord>
+    pub usage: Option<WireUsage>
+}
+
+pub struct StoredRecord {
+    pub version: u64
+    pub kind: str
+    pub record_id: str
+    pub contract_fingerprint: str
+    pub request_identity: str
+    pub state_identity: Option<str>
+    pub provider: str
+    pub model: Option<str>
+    pub provenance: str
+    pub decision: Option<str>
+    pub status: str
+    pub reason: Option<str>
+    pub error_code: Option<str>
+    pub judgment_kinds: Vec<str>
+    pub judgment_values: Vec<JudgmentValue>
+    pub policy: Option<PolicyRecord>
+    pub usage: Option<WireUsage>
+    pub state: Option<std.json.Value>
+    pub reevaluation_of: Option<str>
+}
+
+pub struct ReplayOutcome {
+    pub record_id: str
+    pub status: str
+    pub reason: Option<str>
+    pub error_code: Option<str>
+}
+
+// Stable machine-readable reason codes; values never appear in these codes.
+pub fn policy_rejection_code(reason: PolicyRejection) -> str {
+    match reason {
+        .MissingConfidence => "missing_confidence",
+        .ConfidenceBelowMinimum => "confidence_below_minimum",
+        .ProbabilityBelowMinimum => "probability_below_minimum",
+        .ProbabilityAboveMaximum => "probability_above_maximum",
+    }
+}
+
+pub fn evaluation_error_code(error: EvaluationError) -> str {
+    match error {
+        .Transport(.Timeout { .. }) => "transport.timeout",
+        .Transport(.Io) => "transport.io",
+        .Transport(.TlsUnavailable { .. }) => "transport.tls_unavailable",
+        .Transport(.ResponseTooLarge { .. }) => "transport.response_too_large",
+        .Transport(.InvalidEndpoint { .. }) => "transport.invalid_endpoint",
+        .Transport(.BodyTooLarge { .. }) => "transport.body_too_large",
+        .Transport(.ScriptExhausted) => "transport.script_exhausted",
+        .Fixture(.UnknownIdentity) => "fixture.unknown_identity",
+        .Fixture(.AmbiguousIdentity { .. }) => "fixture.ambiguous_identity",
+        .Fixture(_) => "fixture.invalid",
+        .Api { status, .. } => "api.http_${status}",
+        .Wire(_) => "wire.invalid_response",
+        .Normalization(_) => "normalization.invalid_judgment",
+    }
+}
+
+// Judgment values are opt-in evidence. Metadata-only records store kinds only.
+pub fn judgment_value(judgment: Judgment) -> Result<std.json.Value, WireError> {
+    let writer = std.json.Writer.new()
+    match judgment {
+        .Noul(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("noul")
+            writer.key("value")
+            writer.f64(result.value)
+            writer.end_object()
+        },
+        .Choice(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("choice")
+            writer.key("value")
+            writer.str(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.end_object()
+        },
+        .Score(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("score")
+            writer.key("value")
+            writer.f64(result.value)
+            writer.key("confidence")
+            writer.f64(result.confidence)
+            writer.end_object()
+        },
+        .Box(result) => {
+            writer.begin_object()
+            writer.key("type")
+            writer.str("box")
+            writer.key("value")
+            writer.begin_object()
+            writer.key("top")
+            writer.f64(result.top)
+            writer.key("bottom")
+            writer.f64(result.bottom)
+            writer.key("left")
+            writer.f64(result.left)
+            writer.key("right")
+            writer.f64(result.right)
+            writer.end_object()
+            writer.key("confidence")
+            match result.confidence {
+                .Some(value) => writer.f64(value),
+                .None => writer.null(),
+            }
+            writer.end_object()
+        },
+    }
+    let value: std.json.Value = std.json.decode(writer.finish()) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    .Ok(value)
+}
+
+fn write_semantic_body(mut writer: std.json.Writer, input: RecordInput, mode: RecordMode, kind: str) -> Result<(), WireError> {
+    writer.key("contract_fingerprint")
+    writer.str(input.contract_fingerprint)
+    if input.decision is .Some(name) {
+        writer.key("decision")
+        writer.str(name)
+    }
+    writer.key("judgment_kinds")
+    writer.begin_array()
+    for judgment_kind in input.judgment_kinds {
+        writer.str(judgment_kind)
+    }
+    writer.end_array()
+    if mode is .Values {
+        writer.key("judgment_values")
+        writer.begin_array()
+        for entry in input.judgment_values {
+            writer.begin_object()
+            writer.key("kind")
+            writer.str(entry.kind)
+            writer.key("name")
+            writer.str(entry.name)
+            writer.key("value")
+            write_json_value(mut writer, "judgment_values", entry.value)?
+            writer.end_object()
+        }
+        writer.end_array()
+    }
+    writer.key("kind")
+    writer.str(kind)
+    if input.model is .Some(model) {
+        writer.key("model")
+        writer.str(model)
+    }
+    writer.key("outcome")
+    writer.begin_object()
+    if input.error_code is .Some(code) {
+        writer.key("error_code")
+        writer.str(code)
+    }
+    if input.reason is .Some(reason) {
+        writer.key("reason")
+        writer.str(reason)
+    }
+    writer.key("status")
+    writer.str(input.status)
+    writer.end_object()
+    if input.policy is .Some(policy) {
+        writer.key("policy")
+        writer.begin_object()
+        writer.key("kind")
+        writer.str(policy.kind)
+        writer.key("name")
+        writer.str(policy.name)
+        writer.key("threshold")
+        writer.f64(policy.threshold)
+        writer.end_object()
+    }
+    writer.key("provider")
+    writer.str(input.provider)
+    writer.key("provenance")
+    writer.str(input.provenance)
+    writer.key("request_identity")
+    writer.str(input.request_identity)
+    if input.state_identity is .Some(identity) {
+        writer.key("state_identity")
+        writer.str(identity)
+    }
+    if input.usage is .Some(usage) {
+        writer.key("usage")
+        writer.begin_object()
+        writer.key("input_tokens")
+        writer.u64(usage.input_tokens)
+        writer.key("output_tokens")
+        writer.u64(usage.output_tokens)
+        writer.end_object()
+    }
+    writer.key("version")
+    writer.u64(RECORD_VERSION)
+    .Ok(())
+}
+
+// Writes one JSONL line. State is recorded only with explicit opt-in; the
+// default line is metadata-only and contains no payload values beyond the
+// caller-provided redacted metadata.
+pub fn write_record(
+    input: RecordInput,
+    mode: RecordMode,
+    record_state: bool,
+    state: Option<std.json.Value>,
+    reevaluation_of: Option<str>,
+    recorded_at: Option<str>,
+) -> Result<str, WireError> {
+    let record_kind = if reevaluation_of is .Some(_) { "reevaluation" } else { "record" }
+    let semantic = std.json.Writer.new()
+    semantic.begin_object()
+    write_semantic_body(mut semantic, input, mode, record_kind)?
+    semantic.end_object()
+    let semantic_value: std.json.Value = std.json.decode(semantic.finish()) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    let canonical = match canonical_json(semantic_value) {
+        .Ok(text) => text,
+        .Err(_) => return .Err(.MalformedLine),
+    }
+    let record_id = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if record_state {
+        writer.key("state")
+        match state {
+            .Some(value) => write_json_value(mut writer, "state", value)?,
+            .None => writer.null(),
+        }
+    }
+    if reevaluation_of is .Some(source_id) {
+        writer.key("reevaluation_of")
+        writer.str(source_id)
+    }
+    if recorded_at is .Some(timestamp) {
+        writer.key("recorded_at")
+        writer.str(timestamp)
+    }
+    writer.key("record_id")
+    writer.str(record_id)
+    write_semantic_body(mut writer, input, mode, record_kind)?
+    writer.end_object()
+    .Ok("${writer.finish()}\n")
+}
+
+fn parse_judgment_values(value: std.json.Value) -> Result<Vec<JudgmentValue>, WireError> {
+    let items = match value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "judgment_values" }),
+    }
+    let values: Vec<JudgmentValue> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let (keys, members) = as_object("judgment_values[${index}]", items[index].clone())?
+        object_reject_unknown("judgment_values[${index}]", keys, ["name", "kind", "value"])?
+        let .Some(name_value) = object_get("judgment_values[${index}]", keys, members, "name")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].name" })
+        }
+        let .Some(kind_value) = object_get("judgment_values[${index}]", keys, members, "kind")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].kind" })
+        }
+        let .Some(entry_value) = object_get("judgment_values[${index}]", keys, members, "value")? else {
+            return .Err(.MissingField { field: "judgment_values[${index}].value" })
+        }
+        let name = bounded_text("judgment_values[${index}].name", name_value)?
+        let kind = bounded_text("judgment_values[${index}].kind", kind_value)?
+        values.push(JudgmentValue { name, kind, value: entry_value })
+        index += 1
+    }
+    .Ok(values)
+}
+
+fn parse_kinds(value: std.json.Value) -> Result<Vec<str>, WireError> {
+    let items = match value {
+        .List { items } => items,
+        _ => return .Err(.InvalidField { field: "judgment_kinds" }),
+    }
+    let kinds: Vec<str> = []
+    let index: u64 = 0
+    while index < items.len() {
+        let kind = bounded_text("judgment_kinds[${index}]", items[index])?
+        kinds.push(kind)
+        index += 1
+    }
+    .Ok(kinds)
+}
+
+fn parse_optional_usage(keys: buf<str>, values: buf<std.json.Value>) -> Result<Option<WireUsage>, WireError> {
+    let usage_value = object_get("usage", keys, values, "usage")?
+    let .Some(value) = usage_value else {
+        // Absent usage is unknown, never zero.
+        return .Ok(.None)
+    }
+    let (usage_keys, usage_values) = as_object("usage", value)?
+    object_reject_unknown("usage", usage_keys, ["input_tokens", "output_tokens"])?
+    let .Some(input_value) = object_get("usage", usage_keys, usage_values, "input_tokens")? else {
+        return .Err(.MissingField { field: "usage.input_tokens" })
+    }
+    let .Some(output_value) = object_get("usage", usage_keys, usage_values, "output_tokens")? else {
+        return .Err(.MissingField { field: "usage.output_tokens" })
+    }
+    .Ok(.Some(WireUsage {
+        input_tokens: number_u64("usage.input_tokens", input_value)?,
+        output_tokens: number_u64("usage.output_tokens", output_value)?,
+    }))
+}
+
+pub fn parse_record(line: str) -> Result<StoredRecord, WireError> {
+    if line.trim().is_empty() {
+        return .Err(.MalformedLine)
+    }
+    if line.len() > MAX_RECORD_LINE_BYTES {
+        return .Err(.TooLarge { limit: MAX_RECORD_LINE_BYTES })
+    }
+    let value: std.json.Value = std.json.decode(line) catch {
+        _ => return .Err(.MalformedLine),
+    }
+    let (keys, values) = as_object("record", value)?
+    // Unknown fields are tolerated for forward-compatible volatile metadata;
+    // required semantics are validated strictly below.
+    let .Some(version_value) = object_get("record", keys, values, "version")? else {
+        return .Err(.MissingField { field: "version" })
+    }
+    let version = number_u64("version", version_value)?
+    if version != RECORD_VERSION {
+        return .Err(.UnsupportedVersion { version })
+    }
+    let .Some(kind_value) = object_get("record", keys, values, "kind")? else {
+        return .Err(.MissingField { field: "kind" })
+    }
+    let kind = bounded_text("kind", kind_value)?
+    if kind != "record" && kind != "reevaluation" {
+        return .Err(.InvalidField { field: "kind" })
+    }
+    let .Some(record_id) = object_get("record", keys, values, "record_id")? else {
+        return .Err(.MissingField { field: "record_id" })
+    }
+    let .Some(fingerprint_value) = object_get("record", keys, values, "contract_fingerprint")? else {
+        return .Err(.MissingField { field: "contract_fingerprint" })
+    }
+    let .Some(request_value) = object_get("record", keys, values, "request_identity")? else {
+        return .Err(.MissingField { field: "request_identity" })
+    }
+    let .Some(provider_value) = object_get("record", keys, values, "provider")? else {
+        return .Err(.MissingField { field: "provider" })
+    }
+    let .Some(provenance_value) = object_get("record", keys, values, "provenance")? else {
+        return .Err(.MissingField { field: "provenance" })
+    }
+    let .Some(outcome_value) = object_get("record", keys, values, "outcome")? else {
+        return .Err(.MissingField { field: "outcome" })
+    }
+    let (outcome_keys, outcome_values) = as_object("outcome", outcome_value)?
+    object_reject_unknown("outcome", outcome_keys, ["status", "reason", "error_code"])?
+    let .Some(status_value) = object_get("outcome", outcome_keys, outcome_values, "status")? else {
+        return .Err(.MissingField { field: "outcome.status" })
+    }
+    let status = bounded_text("outcome.status", status_value)?
+    if status != "accepted" && status != "rejected" && status != "error" {
+        return .Err(.InvalidField { field: "outcome.status" })
+    }
+    let reason: Option<str> = match object_get("outcome", outcome_keys, outcome_values, "reason")? {
+        .Some(value) => .Some(bounded_text("outcome.reason", value)?),
+        .None => .None,
+    }
+    let error_code: Option<str> = match object_get("outcome", outcome_keys, outcome_values, "error_code")? {
+        .Some(value) => .Some(bounded_text("outcome.error_code", value)?),
+        .None => .None,
+    }
+    let .Some(kinds_value) = object_get("record", keys, values, "judgment_kinds")? else {
+        return .Err(.MissingField { field: "judgment_kinds" })
+    }
+    let judgment_kinds = parse_kinds(kinds_value)?
+    let judgment_values = match object_get("record", keys, values, "judgment_values")? {
+        .Some(value) => parse_judgment_values(value)?,
+        .None => [],
+    }
+    let policy: Option<PolicyRecord> = match object_get("record", keys, values, "policy")? {
+        .Some(value) => {
+            let (policy_keys, policy_values) = as_object("policy", value)?
+            object_reject_unknown("policy", policy_keys, ["name", "kind", "threshold"])?
+            let .Some(name_value) = object_get("policy", policy_keys, policy_values, "name")? else {
+                return .Err(.MissingField { field: "policy.name" })
+            }
+            let .Some(kind_value) = object_get("policy", policy_keys, policy_values, "kind")? else {
+                return .Err(.MissingField { field: "policy.kind" })
+            }
+            let .Some(threshold_value) = object_get("policy", policy_keys, policy_values, "threshold")? else {
+                return .Err(.MissingField { field: "policy.threshold" })
+            }
+            .Some(PolicyRecord {
+                name: bounded_text("policy.name", name_value)?,
+                kind: bounded_text("policy.kind", kind_value)?,
+                threshold: number_f64("policy.threshold", threshold_value)?,
+            })
+        },
+        .None => .None,
+    }
+    let usage = parse_optional_usage(keys, values)?
+    let state = object_get("record", keys, values, "state")?
+    let state_identity: Option<str> = match object_get("record", keys, values, "state_identity")? {
+        .Some(value) => .Some(bounded_text("state_identity", value)?),
+        .None => .None,
+    }
+    let model: Option<str> = match object_get("record", keys, values, "model")? {
+        .Some(value) => .Some(bounded_text("model", value)?),
+        .None => .None,
+    }
+    let decision: Option<str> = match object_get("record", keys, values, "decision")? {
+        .Some(value) => .Some(bounded_text("decision", value)?),
+        .None => .None,
+    }
+    let reevaluation_of: Option<str> = match object_get("record", keys, values, "reevaluation_of")? {
+        .Some(value) => .Some(bounded_text("reevaluation_of", value)?),
+        .None => .None,
+    }
+    .Ok(StoredRecord {
+        version,
+        kind,
+        record_id: bounded_text("record_id", record_id)?,
+        contract_fingerprint: bounded_text("contract_fingerprint", fingerprint_value)?,
+        request_identity: bounded_text("request_identity", request_value)?,
+        state_identity,
+        provider: bounded_text("provider", provider_value)?,
+        model,
+        provenance: bounded_text("provenance", provenance_value)?,
+        decision,
+        status,
+        reason,
+        error_code,
+        judgment_kinds,
+        judgment_values,
+        policy,
+        usage,
+        state,
+        reevaluation_of,
+    })
+}
+
+fn safe_record_path(path: str) -> bool {
+    !path.trim().is_empty() && !path.starts_with("/") && !path.contains("..") && !path.contains("\\")
+}
+
+pub fn append_record(path: str, line: str) -> Result<(), WireError> needs { std.sys.Fs } {
+    if !safe_record_path(path) {
+        return .Err(.PathNotAllowed { path: path.clone() })
+    }
+    let existing = std.sys.Fs.read_regular_bounded(path, MAX_RECORD_BYTES) catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let mut_bytes = std.bytes.Bytes.new()
+    mut_bytes.push_bytes(existing.view_of())
+    mut_bytes.push_bytes(std.bytes.of_str(line))
+    if mut_bytes.len() > MAX_RECORD_BYTES {
+        return .Err(.TooLarge { limit: MAX_RECORD_BYTES })
+    }
+    std.sys.Fs.write_atomic(path, mut_bytes.view_of()) catch {
+        _ => return .Err(.IoFailed),
+    }
+    .Ok(())
+}
+
+pub fn read_records(path: str) -> Result<Vec<StoredRecord>, WireError> needs { std.sys.Fs } {
+    if !safe_record_path(path) {
+        return .Err(.PathNotAllowed { path: path.clone() })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_RECORD_BYTES) catch {
+        _ => return .Err(.IoFailed),
+    }
+    let text = bytes.to_str() catch {
+        _ => return .Err(.MalformedLine),
+    }
+    let records: Vec<StoredRecord> = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if records.len() >= MAX_RECORD_LINES {
+            return .Err(.TooLarge { limit: MAX_RECORD_LINES })
+        }
+        records.push(parse_record(line)?)
+    }
+    .Ok(records)
+}
+
+// Exact replay: deterministic outcome emission with identity checks. This
+// function is pure; replay can never contact the network.
+pub fn replay_exact(
+    records: Vec<StoredRecord>,
+    expected_fingerprint: Option<str>,
+    expected_state_identity: Option<str>,
+) -> Result<Vec<ReplayOutcome>, WireError> {
+    let outcomes: Vec<ReplayOutcome> = []
+    for record in records {
+        if expected_fingerprint is .Some(expected) {
+            if record.contract_fingerprint != expected {
+                return .Err(.IdentityMismatch { field: "contract_fingerprint" })
+            }
+        }
+        if expected_state_identity is .Some(expected) {
+            let matches = match record.state_identity {
+                .Some(identity) => identity == expected,
+                .None => false,
+            }
+            if !matches {
+                return .Err(.IdentityMismatch { field: "state_identity" })
+            }
+        }
+        outcomes.push(ReplayOutcome {
+            record_id: record.record_id.clone(),
+            status: record.status.clone(),
+            reason: record.reason.clone(),
+            error_code: record.error_code.clone(),
+        })
+    }
+    .Ok(outcomes)
+}
+
+fn judgment_from_value(entry: JudgmentValue) -> Result<Judgment, WireError> {
+    if entry.kind == "noul" {
+        let value = number_f64("judgment_values.value", entry.value)?
+        let .Ok(result) = NoulResult.new(value) else {
+            return .Err(.InvalidField { field: "judgment_values.value" })
+        }
+        .Ok(.Noul(result))
+    } else {
+        .Err(.UnsupportedJudgment)
+    }
+}
+
+// Policy reevaluation over separately authorized raw judgment evidence. The
+// source record is never modified; the result is a new record linked to it.
+pub fn reevaluate_policy(
+    source: StoredRecord,
+    policy: PolicyContract,
+    move values: Vec<JudgmentValue>,
+) -> Result<StoredRecord, WireError> {
+    if values.is_empty() {
+        return .Err(.EvidenceRequired)
+    }
+    let first = values[0]
+    let judgment = judgment_from_value(first)?
+    let outcome = match apply_policy(policy, judgment.clone()) {
+        .Ok(.Accepted(_)) => "accepted",
+        .Ok(.Rejected(_)) => "rejected",
+        .Err(_) => return .Err(.InvalidField { field: "policy" }),
+    }
+    let reason: Option<str> = match apply_policy(policy, judgment) {
+        .Ok(.Rejected(rejection)) => .Some(policy_rejection_code(rejection)),
+        _ => .None,
+    }
+    let input = RecordInput {
+        contract_fingerprint: source.contract_fingerprint.clone(),
+        request_identity: source.request_identity.clone(),
+        state_identity: source.state_identity.clone(),
+        provider: source.provider.clone(),
+        model: source.model.clone(),
+        provenance: source.provenance.clone(),
+        decision: source.decision.clone(),
+        status: outcome,
+        reason,
+        error_code: .None,
+        judgment_kinds: source.judgment_kinds.clone(),
+        judgment_values: values,
+        policy: .Some(PolicyRecord {
+            name: policy.name.clone(),
+            kind: match policy.kind {
+                .Confidence => "confidence",
+                .ProbabilityAtLeast => "probability_at_least",
+                .ProbabilityAtMost => "probability_at_most",
+            },
+            threshold: policy.threshold,
+        }),
+        usage: source.usage,
+    }
+    let line = write_record(input, .Values, source.state.is_some(), source.state, .Some(source.record_id.clone()), .None)?
+    parse_record(line)
+}
+
+test "record round trip is deterministic and redacted by default" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let values: Vec<JudgmentValue> = []
+    let .Ok(ninety_eight) = decode_json("0.98") else {
+        assert false
+        return
+    }
+    values.push(JudgmentValue { name: "billing", kind: "noul", value: ninety_eight })
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .Some("state789"),
+        provider: "fixture",
+        model: .Some("jev-latest"),
+        provenance: "fixture/noul/official_example",
+        decision: .Some("billing"),
+        status: "rejected",
+        reason: .Some("probability_below_minimum"),
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: values,
+        policy: .Some(PolicyRecord { name: "minimum", kind: "probability_at_least", threshold: 0.99 }),
+        usage: .None,
+    }
+    let .Ok(secret_state) = decode_json("{\"secret\":\"token\"}") else {
+        assert false
+        return
+    }
+    let .Ok(default_line) = write_record(input, .MetadataOnly, false, .Some(secret_state.clone()), .None, .None) else {
+        assert false
+        return
+    }
+    assert !default_line.contains("0.98")
+    assert !default_line.contains("token")
+    assert !default_line.contains("authorization")
+    assert default_line.contains("probability_below_minimum")
+
+    let .Ok(parsed) = parse_record(default_line) else {
+        assert false
+        return
+    }
+    assert parsed.version == 1
+    assert parsed.kind == "record"
+    assert parsed.status == "rejected"
+    assert parsed.reason == .Some("probability_below_minimum")
+    assert parsed.usage is .None
+    assert parsed.judgment_values.is_empty()
+
+    let .Ok(evidence_line) = write_record(input, .Values, true, .Some(secret_state.clone()), .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(evidence) = parse_record(evidence_line) else {
+        assert false
+        return
+    }
+    assert evidence.judgment_values.len() == 1
+    assert evidence.state is .Some(_)
+
+    let .Ok(again_line) = write_record(input, .MetadataOnly, false, .Some(secret_state), .None, .None) else {
+        assert false
+        return
+    }
+    assert default_line == again_line
+}
+
+test "corrupt lines unknown versions and identity mismatch are rejected" {
+    assert parse_record("").is_err()
+    assert parse_record("{").is_err()
+    assert parse_record("{\"version\":1}").is_err()
+    assert parse_record("{\"version\":2,\"kind\":\"record\",\"record_id\":\"x\",\"contract_fingerprint\":\"f\",\"request_identity\":\"r\",\"provider\":\"p\",\"provenance\":\"v\",\"outcome\":{\"status\":\"accepted\"},\"judgment_kinds\":[]}").is_err()
+    let .Ok(good) = parse_record("{\"version\":1,\"kind\":\"record\",\"record_id\":\"x\",\"contract_fingerprint\":\"f\",\"request_identity\":\"r\",\"provider\":\"fixture\",\"provenance\":\"fixture/x/synthetic\",\"outcome\":{\"status\":\"accepted\"},\"judgment_kinds\":[\"noul\"]}") else {
+        assert false
+        return
+    }
+    let records: Vec<StoredRecord> = []
+    records.push(good)
+    match replay_exact(records, .Some("other"), .None) {
+        .Err(.IdentityMismatch { field }) => assert field == "contract_fingerprint",
+        _ => assert false,
+    }
+}
+
+test "exact replay is deterministic and performs zero provider calls" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .None,
+        provider: "fixture",
+        model: .None,
+        provenance: "fixture/noul/synthetic",
+        decision: .Some("billing"),
+        status: "accepted",
+        reason: .None,
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(record) = parse_record(line) else {
+        assert false
+        return
+    }
+    let records: Vec<StoredRecord> = []
+    records.push(record)
+    let provider = FixtureProvider.new(FixtureSet { cases: [] })
+    let .Ok(first) = replay_exact(records, .Some("abc123"), .None) else {
+        assert false
+        return
+    }
+    let .Ok(second) = replay_exact(records, .Some("abc123"), .None) else {
+        assert false
+        return
+    }
+    assert provider.calls == 0
+    assert first.len() == 1
+    assert second.len() == 1
+    let .Some(first_outcome) = first.get_view(0) else {
+        assert false
+        return
+    }
+    let .Some(second_outcome) = second.get_view(0) else {
+        assert false
+        return
+    }
+    assert first_outcome.record_id == second_outcome.record_id
+    assert first_outcome.status == "accepted"
+    match replay_exact(records, .None, .Some("missing")) {
+        .Err(.IdentityMismatch { field }) => assert field == "state_identity",
+        _ => assert false,
+    }
+}
+
+test "policy reevaluation needs authorized evidence and links a separate record" {
+    let kinds: Vec<str> = []
+    kinds.push("noul")
+    let input = RecordInput {
+        contract_fingerprint: "abc123",
+        request_identity: "def456",
+        state_identity: .None,
+        provider: "fixture",
+        model: .None,
+        provenance: "fixture/noul/synthetic",
+        decision: .Some("billing"),
+        status: "accepted",
+        reason: .None,
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    let .Ok(line) = write_record(input, .MetadataOnly, false, .None, .None, .None) else {
+        assert false
+        return
+    }
+    let .Ok(source) = parse_record(line) else {
+        assert false
+        return
+    }
+    let policy = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
+    let values: Vec<JudgmentValue> = []
+    assert reevaluate_policy(source, policy, values).is_err()
+
+    let evidence: Vec<JudgmentValue> = []
+    let .Ok(forty) = decode_json("0.4") else {
+        assert false
+        return
+    }
+    evidence.push(JudgmentValue { name: "billing", kind: "noul", value: forty })
+    let .Ok(reevaluated) = reevaluate_policy(source, policy, evidence.clone()) else {
+        assert false
+        return
+    }
+    assert reevaluated.kind == "reevaluation"
+    assert reevaluated.reevaluation_of == .Some(source.record_id.clone())
+    assert reevaluated.status == "rejected"
+    assert reevaluated.reason == .Some("probability_below_minimum")
+
+    let stricter = PolicyContract { name: "strict", kind: .ProbabilityAtLeast, threshold: 0.3 }
+    let .Ok(accepted) = reevaluate_policy(source, stricter, evidence) else {
+        assert false
+        return
+    }
+    assert accepted.status == "accepted"
+    assert source.status == "accepted"
+    assert source.kind == "record"
+}

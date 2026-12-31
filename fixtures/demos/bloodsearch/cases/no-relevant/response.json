@@ -1,0 +1,1 @@
+{"model":"jev-latest","answers":{"rel_d09-packaging":{"type":"noul","noul":0.15},"rank_d09-packaging":{"type":"score","score":0.4,"confidence":0.5,"legend":{"0":"marginal","1":"relevant","2":"highly"},"probabilities":{"0":0.7,"1":0.2,"2":0.1}}},"usage":{"input_tokens":130,"output_tokens":10}}

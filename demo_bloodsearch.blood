@@ -1,0 +1,334 @@
+namespace bloodjev
+
+// BloodSearch (BJ-026): semantic reranking over a bundled synthetic corpus.
+// Deterministic lexical retrieval (BM25-free substring scoring with stable
+// tie-break by document id) selects a bounded candidate set; one bundle request
+// asks a relevance Noul and a ranking Score per candidate. No embeddings and no
+// vector indexing are used or claimed, and there is no hidden fallback.
+
+const BLOODSEARCH_CANDIDATE_CAP: u64 = 5
+
+pub struct Document {
+    pub id: str
+    pub title: str
+    pub text: str
+}
+
+pub struct Candidate {
+    pub doc_id: str
+    pub lexical: u64
+}
+
+fn search_corpus() -> Vec<Document> {
+    let docs: Vec<Document> = []
+    docs.push(Document { id: "d01-migration", title: "Database migration runbook", text: "A failed database migration must be rolled back before retrying. Schema changes are staged first." })
+    docs.push(Document { id: "d02-refunds", title: "Refunds for duplicate charges", text: "A duplicate charge is refunded to the original payment method. Refund status is visible in billing." })
+    docs.push(Document { id: "d03-tls", title: "TLS certificate rotation", text: "TLS certificates for staging rotate automatically. Certificate expiry is monitored." })
+    docs.push(Document { id: "d04-deploy", title: "Deployment checklist", text: "A deployment runs tests first and migrates the database schema before rollout." })
+    docs.push(Document { id: "d05-backups", title: "Backup and restore", text: "Backups run nightly. A restore is validated in staging before production use." })
+    docs.push(Document { id: "d06-invoices", title: "Invoices and receipts", text: "An invoice is issued monthly. Receipts are available in the billing portal." })
+    docs.push(Document { id: "d07-passwords", title: "Password reset policy", text: "A password reset link expires after fifteen minutes and can be used once." })
+    docs.push(Document { id: "d08-latency", title: "API latency monitoring", text: "API latency is monitored per route. Alerts fire when the p95 latency rises." })
+    docs.push(Document { id: "d09-packaging", title: "Product packaging guidelines", text: "A product package uses recycled materials. Package labels carry the batch number and tracking identifier." })
+    docs.push(Document { id: "d10-hours", title: "Support hours", text: "General support is available on weekdays. Urgent incidents are handled any time." })
+    docs
+}
+
+fn query_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    for term in query.lower().split(" ") {
+        if term.len() > 2 {
+            terms.push(term.clone())
+        }
+    }
+    terms
+}
+
+// Deterministic lexical retrieval: substring counts over title plus text,
+// candidates sorted by descending score with stable tie-break on document id.
+fn lexical_retrieve(corpus: Vec<Document>, query: str) -> Vec<Candidate> {
+    let terms = query_terms(query)
+    let scored: Vec<Candidate> = []
+    for doc in corpus {
+        let haystack = "${doc.title} ${doc.text}".lower()
+        let score: u64 = 0
+        for term in terms {
+            let parts = haystack.split(term)
+            score += parts.len() - 1
+        }
+        if score > 0 {
+            scored.push(Candidate { doc_id: doc.id.clone(), lexical: score })
+        }
+    }
+    let capped: Vec<Candidate> = []
+    let used: Vec<str> = []
+    while capped.len() < BLOODSEARCH_CANDIDATE_CAP {
+        let best_index: u64 = 0
+        let best_found = false
+        let best_lexical: u64 = 0
+        let best_id = ""
+        let index: u64 = 0
+        while index < scored.len() {
+            let candidate = scored[index]
+            if !used.contains(candidate.doc_id.clone()) {
+                let better = !best_found || candidate.lexical > best_lexical || (candidate.lexical == best_lexical && candidate.doc_id < best_id)
+                if better {
+                    best_found = true
+                    best_index = index
+                    best_lexical = candidate.lexical
+                    best_id = candidate.doc_id.clone()
+                }
+            }
+            index += 1
+        }
+        let _ = best_index
+        if !best_found {
+            break
+        }
+        used.push(best_id.clone())
+        capped.push(Candidate { doc_id: best_id.clone(), lexical: best_lexical })
+    }
+    capped
+}
+
+fn rank_contract(candidates: Vec<Candidate>) -> str {
+    let text = "[pyjev]\nschema = 2\n\n[decision.rerank]\ntype = 'bundle'\nmodel = 'jev-latest'\n"
+    let content = text
+    for candidate in candidates {
+        content = "${content}\n[decision.rerank.questions.rel_${candidate.doc_id}]\ntype = 'noul'\nquestion = 'Is document ${candidate.doc_id} relevant to the query?'\n\n[decision.rerank.questions.rank_${candidate.doc_id}]\ntype = 'score'\nquestion = 'Rank how well document ${candidate.doc_id} matches the query.'\nlevels = ['marginal', 'relevant', 'highly']\n"
+    }
+    content
+}
+
+fn search_case_query(case_name: str) -> Option<str> {
+    match case_name {
+        "refund-charge" => .Some("refund duplicate charge"),
+        "migration-failure" => .Some("database migration failure"),
+        "no-relevant" => .Some("ship a package tracking number"),
+        "missing-fixture" => .Some("password reset link"),
+        "empty-corpus" => .Some("quantum banana smoothie"),
+        _ => .None,
+    }
+}
+
+fn rank_value(judgment: Judgment) -> f64 {
+    match judgment {
+        .Score(result) => result.value,
+        _ => 0.0,
+    }
+}
+
+fn relevance_value(judgment: Judgment) -> f64 {
+    match judgment {
+        .Noul(result) => result.value,
+        _ => 0.0,
+    }
+}
+
+fn search_report(case_name: str, root: str, query: str, candidates: Vec<Candidate>, evaluation: Evaluation) -> Result<str, DemoError> {
+    let lines = "BloodSearch: semantic reranking\ncase: ${case_name}\n${demo_provenance(root, case_name, evaluation.provenance)}\nquery: ${query}\nlexical baseline (deterministic substring scoring, tie-break by id):\n"
+    let content = lines
+    for candidate in candidates {
+        content = "${content}\n  ${candidate.doc_id} lexical=${candidate.lexical}\n"
+    }
+    content = "${content}\nrequests used: 1 (candidate cap ${BLOODSEARCH_CANDIDATE_CAP}, candidates ${candidates.len()}, no hidden fallback)\nscore distribution (rubric marginal=0, relevant=1, highly=2):\n"
+    for candidate in candidates {
+        let rel = match evaluation_find(evaluation, "rel_${candidate.doc_id}") {
+            .Some(judgment) => relevance_value(judgment),
+            .None => 0.0,
+        }
+        let rank = match evaluation_find(evaluation, "rank_${candidate.doc_id}") {
+            .Some(judgment) => rank_value(judgment),
+            .None => 0.0,
+        }
+        content = "${content}\n  ${candidate.doc_id} relevance=${std.text.show(rel)} semantic=${std.text.show(rank)}\n"
+    }
+    let ranked_ids: Vec<str> = []
+    let ranked_scores: Vec<f64> = []
+    for candidate in candidates {
+        if ranked_scores.len() < 64 {
+            ranked_ids.push(candidate.doc_id.clone())
+            ranked_scores.push(0.0)
+        }
+    }
+    let reranked = "semantic reranking (stable tie-break by document id):"
+    content = "${content}\n${reranked}\n"
+    let emitted: Vec<str> = []
+    let position: u64 = 1
+    while emitted.len() < ranked_ids.len() {
+        let best_index: u64 = 0
+        let best_found = false
+        let best_score: f64 = 0.0
+        let best_id = ""
+        let index: u64 = 0
+        while index < ranked_ids.len() {
+            let doc_id = ranked_ids[index]
+            if !emitted.contains(doc_id.clone()) {
+                let rel = match evaluation_find(evaluation, "rel_${doc_id}") {
+                    .Some(judgment) => relevance_value(judgment),
+                    .None => 0.0,
+                }
+                let rank = match evaluation_find(evaluation, "rank_${doc_id}") {
+                    .Some(judgment) => rank_value(judgment),
+                    .None => 0.0,
+                }
+                if rel >= 0.5 {
+                    let better = !best_found || rank > best_score || (rank == best_score && doc_id < best_id)
+                    if better {
+                        best_found = true
+                        best_index = index
+                        best_score = rank
+                        best_id = doc_id.clone()
+                    }
+                }
+            }
+            index += 1
+        }
+        let _ = best_index
+        if !best_found {
+            break
+        }
+        emitted.push(best_id.clone())
+        content = "${content}\n  ${position}. ${best_id} semantic=${std.text.show(best_score)}\n"
+        position += 1
+    }
+    if emitted.is_empty() {
+        content = "${content}\n  no relevant documents\n"
+    }
+    content = "${content}\nrejected or uncertain candidates (relevance below 0.5):\n"
+    let any_rejected = false
+    for candidate in candidates {
+        let rel = match evaluation_find(evaluation, "rel_${candidate.doc_id}") {
+            .Some(judgment) => relevance_value(judgment),
+            .None => 0.0,
+        }
+        if rel < 0.5 {
+            content = "${content}\n  ${candidate.doc_id} relevance=${std.text.show(rel)}\n"
+            any_rejected = true
+        }
+    }
+    if !any_rejected {
+        content = "${content}\n  none\n"
+    }
+    let finished = "${content}\nnote: lexical retrieval and reranking use no embeddings and no vector index.\n${demo_footer()}"
+    .Ok(finished)
+}
+
+pub fn run_bloodsearch(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+    if case_name == "help" {
+        return .Ok(demo_help("bloodsearch", "deterministic lexical retrieval with semantic reranking over a synthetic corpus", [
+            "refund-charge",
+            "migration-failure",
+            "no-relevant",
+            "missing-fixture",
+            "empty-corpus",
+        ]))
+    }
+    let query = match search_case_query(case_name) {
+        .Some(text) => text,
+        .None => return .Err(.UnknownCase),
+    }
+    let corpus = search_corpus()
+    let candidates = lexical_retrieve(corpus, query)
+    if candidates.is_empty() {
+        return .Ok("BloodSearch: semantic reranking\ncase: ${case_name}\n${demo_provenance(root, case_name, "synthetic")}\nquery: ${query}\nlexical baseline: no candidates\nrequests used: 0 (no candidates, no hidden fallback)\n${demo_footer()}")
+    }
+    let contract = rank_contract(candidates)
+    let state_text = "\"${query}\""
+    let outcome = demo_evaluate(root, contract, state_text)
+    let evaluation = match outcome {
+        .Ok((evaluation, _)) => evaluation,
+        .Err(.Failed { message }) => {
+            return .Ok("BloodSearch: semantic reranking\ncase: ${case_name}\n${demo_provenance(root, case_name, "synthetic")}\nquery: ${query}\nfailure: ${message} (fails closed)\n${demo_footer()}")
+        },
+        .Err(error) => return .Err(error),
+    }
+    search_report(case_name, root, query, candidates, evaluation)
+}
+
+test "bloodsearch reranks deterministically with expected relevant ids" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodsearch"
+        let .Ok(refund) = run_bloodsearch("refund-charge", root) else {
+            assert false
+            return
+        }
+        assert refund.contains("1. d02-refunds semantic=2")
+        assert refund.contains("requests used: 1")
+        assert refund.contains("no embeddings")
+
+        let .Ok(migration) = run_bloodsearch("migration-failure", root) else {
+            assert false
+            return
+        }
+        assert migration.contains("1. d01-migration semantic=2")
+        assert migration.contains("2. d04-deploy semantic=1")
+        let first = migration.find("1. d01-migration") catch {
+            std.NotFound { .. } => 0,
+        }
+        let second = migration.find("2. d04-deploy") catch {
+            std.NotFound { .. } => 0,
+        }
+        assert first < second
+
+        let .Ok(migration_again) = run_bloodsearch("migration-failure", root) else {
+            assert false
+            return
+        }
+        assert migration == migration_again
+    }
+}
+
+test "bloodsearch breaks lexical ties by document id and caps candidates" {
+    let corpus: Vec<Document> = []
+    corpus.push(Document { id: "b-doc", title: "alpha beta", text: "" })
+    corpus.push(Document { id: "a-doc", title: "alpha beta", text: "" })
+    corpus.push(Document { id: "c-doc", title: "alpha", text: "" })
+    let candidates = lexical_retrieve(corpus, "alpha beta")
+    assert candidates.len() == 3
+    let .Some(first) = candidates.get_view(0) else {
+        assert false
+        return
+    }
+    assert first.doc_id == "a-doc"
+    let .Some(third) = candidates.get_view(2) else {
+        assert false
+        return
+    }
+    assert third.doc_id == "c-doc"
+
+    let empty: Vec<Document> = []
+    assert lexical_retrieve(empty, "alpha").is_empty()
+}
+
+test "bloodsearch reports no relevant results without fallback" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodsearch"
+        let .Ok(report) = run_bloodsearch("no-relevant", root) else {
+            assert false
+            return
+        }
+        assert report.contains("no relevant documents")
+        assert report.contains("d09-packaging relevance=0.15")
+        assert report.contains("no hidden fallback")
+
+        let .Ok(empty_report) = run_bloodsearch("empty-corpus", root) else {
+            assert false
+            return
+        }
+        assert empty_report.contains("requests used: 0")
+        assert empty_report.contains("no candidates")
+    }
+}
+
+test "bloodsearch fails closed when fixtures are missing" {
+    provide { std.sys.SystemFs } {
+        let root = "fixtures/demos/bloodsearch"
+        let .Ok(report) = run_bloodsearch("missing-fixture", root) else {
+            assert false
+            return
+        }
+        assert report.contains("fixture.unknown_identity")
+        assert report.contains("fails closed")
+    }
+}

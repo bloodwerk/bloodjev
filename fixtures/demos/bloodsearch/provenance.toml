@@ -1,0 +1,26 @@
+# BloodSearch demo fixtures (BJ-026). All values are synthetic fixture data
+# authored for this repository. They are NOT model output. The corpus is a
+# bundled synthetic corpus; no embeddings or vector index are used.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic relevance and ranking values are authored, not model output."
+
+[case.refund-charge]
+kind = "synthetic"
+source = "BloodSearch case refund-charge (expected relevant: d02-refunds)"
+request = "cases/refund-charge/request.json"
+response = "cases/refund-charge/response.json"
+
+[case.migration-failure]
+kind = "synthetic"
+source = "BloodSearch case migration-failure (expected order: d01-migration, d04-deploy)"
+request = "cases/migration-failure/request.json"
+response = "cases/migration-failure/response.json"
+
+[case.no-relevant]
+kind = "synthetic"
+source = "BloodSearch case no-relevant (no relevant documents)"
+request = "cases/no-relevant/request.json"
+response = "cases/no-relevant/response.json"

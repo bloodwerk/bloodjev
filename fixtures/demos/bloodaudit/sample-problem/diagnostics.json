@@ -1,0 +1,1 @@
+{"diagnostics": [{"file": "src/bad.txt", "line": 4, "code": "E001", "message": "unchecked result: load() may fail"}, {"file": "src/bad.txt", "line": 6, "code": "W002", "message": "dead comment: errors are ignored"}]}

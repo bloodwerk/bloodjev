@@ -1,0 +1,67 @@
+# BloodRouter demo fixtures (BJ-022). All values are synthetic fixture data
+# authored for this repository. They are NOT model output.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic confidences (0.94 for the failed-database-migration example etc.) are authored values, not calibrated model output."
+
+[case.billing]
+kind = "synthetic"
+source = "BloodRouter demo case billing (synthetic)"
+request = "cases/billing/request.json"
+response = "cases/billing/response.json"
+
+[case.engineering]
+kind = "synthetic"
+source = "BloodRouter demo case engineering: failed database migration routes to engineering (synthetic confidence 0.94)"
+request = "cases/engineering/request.json"
+response = "cases/engineering/response.json"
+
+[case.operations]
+kind = "synthetic"
+source = "BloodRouter demo case operations (synthetic)"
+request = "cases/operations/request.json"
+response = "cases/operations/response.json"
+
+[case.general]
+kind = "synthetic"
+source = "BloodRouter demo case general (synthetic)"
+request = "cases/general/request.json"
+response = "cases/general/response.json"
+
+[case.ambiguous]
+kind = "synthetic"
+source = "BloodRouter demo case ambiguous (low confidence review path, synthetic)"
+request = "cases/ambiguous/request.json"
+response = "cases/ambiguous/response.json"
+
+[case.unicode]
+kind = "synthetic"
+source = "BloodRouter demo case unicode (synthetic)"
+request = "cases/unicode/request.json"
+response = "cases/unicode/response.json"
+
+[case.tie]
+kind = "synthetic"
+source = "BloodRouter demo case tie (equal probabilities, synthetic)"
+request = "cases/tie/request.json"
+response = "cases/tie/response.json"
+
+[case.unknown-label]
+kind = "synthetic"
+source = "BloodRouter demo case unknown-label (choice outside the validated enum, synthetic)"
+request = "cases/unknown-label/request.json"
+response = "cases/unknown-label/response.json"
+
+[case.bad-distribution]
+kind = "synthetic"
+source = "BloodRouter demo case bad-distribution (probabilities do not sum to 1, synthetic)"
+request = "cases/bad-distribution/request.json"
+response = "cases/bad-distribution/response.json"
+
+[case.malformed-response]
+kind = "synthetic"
+source = "BloodRouter demo case malformed-response (broken body, synthetic)"
+request = "cases/malformed-response/request.json"
+response = "cases/malformed-response/response.json"

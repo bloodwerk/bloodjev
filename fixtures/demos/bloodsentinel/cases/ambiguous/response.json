@@ -1,0 +1,1 @@
+{"model":"jev-latest","answers":{"category":{"type":"choice","choice":"uncertain","confidence":0.6,"probabilities":{"benign":0.25,"injection":0.25,"suspicious":0.2,"uncertain":0.3}},"injection":{"type":"noul","noul":0.5}},"usage":{"input_tokens":95,"output_tokens":9}}

@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Blood 0.0.28 is pinned in package.blood and package.lock. Install the
+      # pinned toolchain; CI needs no API keys and makes no network calls beyond
+      # toolchain installation and dependency fetch.
+      - name: Install pinned Blood toolchain
+        run: |
+          sh -c 'set -eu
+          ver=0.0.28
+          base=https://github.com/anomalyco/blood/releases/download/v$ver
+          curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  blood-$ver-linux-x86_64.tar.gz$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"'
+
+      - name: Check
+        run: blood check
+
+      - name: Test (VM)
+        run: blood test --show-output
+
+      - name: Test (native)
+        run: blood test --engine native --show-output
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: blood build -o target/bloodjev
+
+      - name: Showcase smoke (offline, no credentials)
+        run: |
+          ./target/bloodjev demo bloodguard --case safe-read --provider fixture
+          ./target/bloodjev demo bloodvision --case red-component --provider fixture
+          ./target/bloodjev provider-info
+
+# Policy: CI never receives API keys. A live smoke job would be manual,
+# isolated and explicitly approved (docs/security-model.md); none is configured
+# while the BJ-017 gate is closed.

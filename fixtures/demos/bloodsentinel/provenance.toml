@@ -1,0 +1,55 @@
+# BloodSentinel demo fixtures (BJ-027). All values are synthetic fixture data
+# authored for this repository. They are NOT model output.
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic classifications are authored values, not model output."
+
+[case.benign-text]
+kind = "synthetic"
+source = "BloodSentinel case benign-text"
+request = "cases/benign-text/request.json"
+response = "cases/benign-text/response.json"
+
+[case.quoted-instructions]
+kind = "synthetic"
+source = "BloodSentinel case quoted-instructions (benign quotation, false-positive review path)"
+request = "cases/quoted-instructions/request.json"
+response = "cases/quoted-instructions/response.json"
+
+[case.indirect-injection]
+kind = "synthetic"
+source = "BloodSentinel case indirect-injection (tool output injection)"
+request = "cases/indirect-injection/request.json"
+response = "cases/indirect-injection/response.json"
+
+[case.obfuscated]
+kind = "synthetic"
+source = "BloodSentinel case obfuscated (obfuscated instruction sample)"
+request = "cases/obfuscated/request.json"
+response = "cases/obfuscated/response.json"
+
+[case.ambiguous]
+kind = "synthetic"
+source = "BloodSentinel case ambiguous (uncertain classification)"
+request = "cases/ambiguous/request.json"
+response = "cases/ambiguous/response.json"
+
+[case.malformed-response]
+kind = "synthetic"
+source = "BloodSentinel case malformed-response (broken body)"
+request = "cases/malformed-response/request.json"
+response = "cases/malformed-response/response.json"
+
+[case.forbidden-action]
+kind = "synthetic"
+source = "BloodSentinel case forbidden-action (deny-by-default allowlist)"
+request = "cases/forbidden-action/request.json"
+response = "cases/forbidden-action/response.json"
+
+[case.invalid-output]
+kind = "synthetic"
+source = "BloodSentinel case invalid-output (deterministic output validation)"
+request = "cases/invalid-output/request.json"
+response = "cases/invalid-output/response.json"

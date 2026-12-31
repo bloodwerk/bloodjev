@@ -63,6 +63,7 @@ pub struct ScriptedTransport {
 }
 
 // The live adapter is security-gated (BJ-017); 0.2.0 ships it unavailable.
+@derive(Copy)
 pub struct TypesafeTransport {
     pub security_gate_passed: bool
 }

@@ -1,0 +1,57 @@
+# BloodVision demo fixtures (BJ-023). All values are synthetic fixture data
+# authored for this repository. Boxes are synthetic fixture detections, not
+# real model output. The image is the original synthetic workbench asset
+# (fixtures/system_one/ASSETS.md).
+[provenance]
+schema_version = 1
+spec = "BloodJev demo fixtures"
+retrieved = "2026-12-30"
+note = "Synthetic boxes and confidences are authored values, not model output."
+
+[case.red-component]
+kind = "synthetic"
+source = "BloodVision case red-component: one red rectangle (synthetic box)"
+request = "cases/red-component/request.json"
+response = "cases/red-component/response.json"
+
+[case.two-components]
+kind = "synthetic"
+source = "BloodVision case two-components: red rectangle plus green strip (synthetic boxes)"
+request = "cases/two-components/request.json"
+response = "cases/two-components/response.json"
+
+[case.no-detection]
+kind = "synthetic"
+source = "BloodVision case no-detection: companion noul below threshold"
+request = "cases/no-detection/request.json"
+response = "cases/no-detection/response.json"
+
+[case.edge-box]
+kind = "synthetic"
+source = "BloodVision case edge-box: full-frame coordinates (synthetic)"
+request = "cases/edge-box/request.json"
+response = "cases/edge-box/response.json"
+
+[case.invalid-coordinates]
+kind = "synthetic"
+source = "BloodVision case invalid-coordinates: inverted edges fail closed"
+request = "cases/invalid-coordinates/request.json"
+response = "cases/invalid-coordinates/response.json"
+
+[case.unsupported-media]
+kind = "synthetic"
+source = "BloodVision case unsupported-media: gif placeholder rejected"
+request = "cases/unsupported-media/request.json"
+response = "cases/unsupported-media/response.json"
+
+[case.missing-file]
+kind = "synthetic"
+source = "BloodVision case missing-file: absent asset fails closed"
+request = "cases/missing-file/request.json"
+response = "cases/missing-file/response.json"
+
+[case.markup]
+kind = "synthetic"
+source = "BloodVision case markup: hostile caption text is escaped"
+request = "cases/markup/request.json"
+response = "cases/markup/response.json"

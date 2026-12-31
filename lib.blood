@@ -1,2 +1,20 @@
 namespace bloodjev
 
+// Public library API (BJ-029 surface). Everything `pub` in this package is the
+// supported library surface:
+//   compile:      compile_contract, parse_contract, decision_fingerprint
+//   evaluate:     build_request, fixture_evaluate, evaluate_wire,
+//                 evaluate_bundle_policy, apply_policy
+//   validate:     validate_state, resolve_state, load_state_schema,
+//                 check_state_schema, project_state
+//   replay:       write_record, parse_record, read_records, append_record,
+//                 replay_exact, reevaluate_policy
+//   capabilities: decode_models_response, classify_api_status,
+//                 ProviderCapabilities, json provider inspection via the CLI
+//   transport:    TransportEndpoint, TransportRequest, scripted_send,
+//                 transport_send (live boundary is security-gated)
+//
+// A separate example package cannot consume this package yet: Blood package
+// tooling installs published `source: .Blood` dependencies, and BloodJev 0.2.0
+// is not published. The eight showcase demos in `demo.blood` are the verified
+// in-repo consumers of this API.

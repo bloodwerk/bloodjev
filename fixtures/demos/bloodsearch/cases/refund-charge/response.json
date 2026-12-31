@@ -1,0 +1,1 @@
+{"model":"jev-latest","answers":{"rel_d02-refunds":{"type":"noul","noul":0.95},"rank_d02-refunds":{"type":"score","score":2.0,"confidence":0.8,"legend":{"0":"marginal","1":"relevant","2":"highly"},"probabilities":{"0":0.0,"1":0.0,"2":1.0}}},"usage":{"input_tokens":130,"output_tokens":10}}
