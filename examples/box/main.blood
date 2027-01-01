@@ -4,7 +4,7 @@ namespace bloodjev
 // including the documented no-detection result. Coordinates are normalized
 // and validated before they reach application rendering.
 
-priv fn example_box(mut client: JevClient, question: str, asset_name: str, asset_format: str, asset_data: [u8], context: str) -> Result<str, ClientError> {
+priv fn example_box(mut client: JevClient, question: str, asset_name: str, asset_format: str, asset_data: [u8], context: str) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match JevClient.box(mut client, question, asset_name, asset_format, asset_data, context, .None, .None) {
         .Ok(.NoDetection) => .Ok("no detection (documented result; no coordinates are invented)"),
         .Ok(.Ungated(result)) => .Ok("box: top=${std.text.show(result.top)} bottom=${std.text.show(result.bottom)} left=${std.text.show(result.left)} right=${std.text.show(result.right)}"),
@@ -14,7 +14,7 @@ priv fn example_box(mut client: JevClient, question: str, asset_name: str, asset
     }
 }
 
-test "example box returns normalized coordinates" {
+test "example box returns normalized coordinates" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.66,\"left\":0.19,\"right\":0.68},\"confidence\":0.8}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })
@@ -33,7 +33,7 @@ test "example box returns normalized coordinates" {
     assert text.contains("box: top=0.2")
 }
 
-test "example box handles no detection and malformed coordinates" {
+test "example box handles no detection and malformed coordinates" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     // An empty answers object is the documented no-detection result.
     let empty_body = "{\"model\":\"m\",\"answers\":{},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []

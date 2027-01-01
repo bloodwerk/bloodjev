@@ -214,11 +214,11 @@ fn search_report(case_name: str, root: str, query: str, candidates: Vec<Candidat
     .Ok(finished)
 }
 
-priv fn run_bloodsearch(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodsearch(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodsearch_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodsearch_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodsearch_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodsearch", "deterministic lexical retrieval with semantic reranking over a synthetic corpus", [
             "refund-charge",
@@ -235,7 +235,7 @@ pub fn run_bloodsearch_source(case_name: str, move source: DemoSource) -> Result
     search_run_query(case_name, move source, query, search_corpus())
 }
 
-fn search_run_query(case_name: str, move source: DemoSource, query: str, move corpus: Vec<Document>) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn search_run_query(case_name: str, move source: DemoSource, query: str, move corpus: Vec<Document>) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let candidates = lexical_retrieve(corpus, query)
     if candidates.is_empty() {
@@ -259,7 +259,7 @@ fn search_run_query(case_name: str, move source: DemoSource, query: str, move co
 // documents the built-in sample corpus is used. Retrieval is lexical and
 // deterministic; reranking issues exactly one request and never batches
 // silently.
-pub fn run_bloodsearch_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodsearch_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -311,7 +311,7 @@ pub fn run_bloodsearch_custom(move source: DemoSource, move app: AppOptions) -> 
     search_run_query("custom", move source, query, corpus)
 }
 
-test "bloodsearch reranks deterministically with expected relevant ids" {
+test "bloodsearch reranks deterministically with expected relevant ids" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsearch"
         let .Ok(refund) = run_bloodsearch("refund-charge", root) else {
@@ -344,7 +344,7 @@ test "bloodsearch reranks deterministically with expected relevant ids" {
     }
 }
 
-test "bloodsearch breaks lexical ties by document id and caps candidates" {
+test "bloodsearch breaks lexical ties by document id and caps candidates" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let corpus: Vec<Document> = []
     corpus.push(Document { id: "b-doc", title: "alpha beta", text: "" })
     corpus.push(Document { id: "a-doc", title: "alpha beta", text: "" })
@@ -366,7 +366,7 @@ test "bloodsearch breaks lexical ties by document id and caps candidates" {
     assert lexical_retrieve(empty, "alpha").is_empty()
 }
 
-test "bloodsearch reports no relevant results without fallback" {
+test "bloodsearch reports no relevant results without fallback" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsearch"
         let .Ok(report) = run_bloodsearch("no-relevant", root) else {
@@ -386,7 +386,7 @@ test "bloodsearch reports no relevant results without fallback" {
     }
 }
 
-test "bloodsearch fails closed when fixtures are missing" {
+test "bloodsearch fails closed when fixtures are missing" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsearch"
         let .Ok(report) = run_bloodsearch("missing-fixture", root) else {
@@ -399,7 +399,7 @@ test "bloodsearch fails closed when fixtures are missing" {
 }
 
 
-test "bloodsearch custom real input reranks over the sample corpus" {
+test "bloodsearch custom real input reranks over the sample corpus" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsearch"
         let app = AppOptions { context: .Some("{\"query\":\"refund duplicate charge\"}"), input_text: .None, model: .None }
@@ -413,7 +413,7 @@ test "bloodsearch custom real input reranks over the sample corpus" {
     }
 }
 
-test "bloodsearch custom real input validates documents and bounds" {
+test "bloodsearch custom real input validates documents and bounds" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsearch"
         let missing = AppOptions { context: .Some("{\"documents\":[]}"), input_text: .None, model: .None }
@@ -424,7 +424,7 @@ test "bloodsearch custom real input validates documents and bounds" {
     }
 }
 
-test "bloodsearch custom live path ranks local documents in one request" {
+test "bloodsearch custom live path ranks local documents in one request" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"rank_d1\":{\"type\":\"score\",\"score\":1.25,\"confidence\":0.5,\"legend\":{\"0\":\"marginal\",\"1\":\"relevant\",\"2\":\"highly\"},\"probabilities\":{\"0\":0.25,\"1\":0.25,\"2\":0.5}},\"rel_d1\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []

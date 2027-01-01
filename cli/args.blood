@@ -364,6 +364,12 @@ fn flags_allowed(action: CliAction, request: CliRequest) -> bool {
             allow_profile = true
         },
         .Init => allow_dir = true,
+        .Playground => {
+            allow_context = true
+            allow_provider = true
+            allow_profile = true
+            allow_model = true
+        },
         .AuthLogin => {
             allow_stdin = true
             allow_profile = true
@@ -578,6 +584,9 @@ fn parse_cli(args: [str]) -> Result<CliRequest, ()> {
         }
         parsed.item_name = .Some(args[2].clone())
         return finish_parse(parsed)
+    }
+    if command == "playground" {
+        return finish_parse(parse_command_flags(args, 1, .Playground)?)
     }
     if command == "doctor" {
         if args.len() > 3 {

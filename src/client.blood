@@ -176,7 +176,7 @@ priv fn api_client_error(status: u64, detail: str) -> ClientError {
     .Api { status, detail: detail.clone() }
 }
 
-priv fn client_send(mut client: JevClient, move request: TransportRequest) -> Result<TransportResponse, ClientError> {
+priv fn client_send(mut client: JevClient, move request: TransportRequest) -> Result<TransportResponse, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let (updated, outcome) = transport_send(client.transport.clone(), request)
     client.transport = updated
     match outcome {
@@ -195,41 +195,36 @@ priv fn client_send(mut client: JevClient, move request: TransportRequest) -> Re
     }
 }
 
-priv fn client_execute(mut client: JevClient, move decision: DecisionContract, move state: std.json.Value, explicit_model: Option<str>, move assets: Vec<WireAsset>) -> Result<Evaluation, ClientError> {
-    match client.binding {
-        .Profile { .. } => {
-            // Fail closed before any transport, request or credential work.
-            .Err(.SecurityGate { reason: "live transport is not activated in 0.3.0" })
-        },
-        .Offline => {
-            let model = select_model(client.binding, explicit_model, decision.model)
-            let request = match build_request(move decision, move state, model) {
-                .Ok(request) => request,
-                .Err(error) => return .Err(.Wire(error)),
-            }
-            let wired = match SystemOneRequest.new(request.model, request.state, request.questions, move assets, false) {
-                .Ok(wired) => wired,
-                .Err(error) => return .Err(.Wire(error)),
-            }
-            let body = match encode_request(wired) {
-                .Ok(body) => body,
-                .Err(error) => return .Err(.Wire(error)),
-            }
-            let endpoint = match TransportEndpoint.new("https://api.typesafe.ai", "/v1/systemone") {
-                .Ok(endpoint) => endpoint,
-                .Err(failure) => return .Err(.Transport(failure)),
-            }
-            let headers = system_one_headers(wired)
-            let transport_request = match TransportRequest.new(.Post, endpoint, headers, body, 60000, 1048576) {
-                .Ok(request) => request,
-                .Err(failure) => return .Err(.Transport(failure)),
-            }
-            let response = client_send(mut client, move transport_request)?
-            match evaluate_wire(wired, response.body, "bloodjev/sdk", 1) {
-                .Ok(evaluation) => .Ok(evaluation),
-                .Err(error) => return .Err(evaluation_client_error(error)),
-            }
-        },
+priv fn client_execute(mut client: JevClient, move decision: DecisionContract, move state: std.json.Value, explicit_model: Option<str>, move assets: Vec<WireAsset>) -> Result<Evaluation, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    // Activated live sends flow through the same path for profile and
+    // injected clients; the transport gate and credential resolution at the
+    // send boundary decide what leaves the machine.
+    let model = select_model(client.binding, explicit_model, decision.model)
+    let request = match build_request(move decision, move state, model) {
+        .Ok(request) => request,
+        .Err(error) => return .Err(.Wire(error)),
+    }
+    let wired = match SystemOneRequest.new(request.model, request.state, request.questions, move assets, false) {
+        .Ok(wired) => wired,
+        .Err(error) => return .Err(.Wire(error)),
+    }
+    let body = match encode_request(wired) {
+        .Ok(body) => body,
+        .Err(error) => return .Err(.Wire(error)),
+    }
+    let endpoint = match TransportEndpoint.new("https://api.typesafe.ai", "/v1/systemone") {
+        .Ok(endpoint) => endpoint,
+        .Err(failure) => return .Err(.Transport(failure)),
+    }
+    let headers = system_one_headers(wired)
+    let transport_request = match TransportRequest.new(.Post, endpoint, headers, body, 60000, 1048576) {
+        .Ok(request) => request,
+        .Err(failure) => return .Err(.Transport(failure)),
+    }
+    let response = client_send(mut client, move transport_request)?
+    match evaluate_wire(wired, response.body, "bloodjev/sdk", 1) {
+        .Ok(evaluation) => .Ok(evaluation),
+        .Err(error) => return .Err(evaluation_client_error(error)),
     }
 }
 
@@ -293,13 +288,13 @@ priv fn primitive_decision(kind: PrimitiveKind, question: str, move options: Vec
     })
 }
 
-pub fn JevClient.noul(mut client: JevClient, question: str, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+pub fn JevClient.noul(mut client: JevClient, question: str, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let decision = primitive_decision(.Noul, question, [], [])?
     let evaluation = client_execute(mut client, move decision, text_state(context), model, [])?
     named_judgment(evaluation, CLIENT_QUESTION_NAME, policy)
 }
 
-pub fn JevClient.choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+pub fn JevClient.choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if choices.len() < 2 {
         return .Err(.InvalidInput { reason: "choice-domain" })
     }
@@ -324,7 +319,7 @@ pub fn JevClient.choice(mut client: JevClient, question: str, move choices: Vec<
     named_judgment(evaluation, CLIENT_QUESTION_NAME, policy)
 }
 
-pub fn JevClient.score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> {
+pub fn JevClient.score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientOutcome, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if levels.is_empty() {
         return .Err(.InvalidInput { reason: "score-levels" })
     }
@@ -348,7 +343,7 @@ pub fn JevClient.score(mut client: JevClient, question: str, move levels: Vec<st
 }
 
 // The image asset is validated before any request is built.
-pub fn JevClient.box(mut client: JevClient, question: str, asset_name: str, asset_format: str, asset_data: [u8], context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientBoxOutcome, ClientError> {
+pub fn JevClient.box(mut client: JevClient, question: str, asset_name: str, asset_format: str, asset_data: [u8], context: str, model: Option<str>, policy: Option<PolicyContract>) -> Result<ClientBoxOutcome, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if asset_name.trim().is_empty() {
         return .Err(.InvalidInput { reason: "asset-name" })
     }
@@ -428,7 +423,7 @@ priv fn policy_bindings(contract: Contract, bundle: DecisionContract) -> Result<
 // Evaluates one named decision from a compiled contract through the shared
 // request path. The outcome keeps ungated, accepted and rejected judgments
 // distinct so application authority stays with the application.
-pub fn JevClient.evaluate(mut client: JevClient, contract: Contract, decision_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<ClientOutcome, ClientError> {
+pub fn JevClient.evaluate(mut client: JevClient, contract: Contract, decision_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<ClientOutcome, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let .Some(decision) = client_find_decision(contract, decision_name) else {
         return .Err(.InvalidInput { reason: "unknown-decision" })
     }
@@ -466,7 +461,7 @@ pub fn JevClient.evaluate(mut client: JevClient, contract: Contract, decision_na
 // Evaluates a compiled bundle as one request with atomic policy semantics:
 // any rejected child rejects the whole bundle, and rejection diagnostics
 // never carry judgment values.
-pub fn JevClient.evaluate_bundle(mut client: JevClient, contract: Contract, bundle_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<BundleDisposition, ClientError> {
+pub fn JevClient.evaluate_bundle(mut client: JevClient, contract: Contract, bundle_name: str, move state: std.json.Value, move options: EvalOptions) -> Result<BundleDisposition, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let .Some(bundle) = client_find_decision(contract, bundle_name) else {
         return .Err(.InvalidInput { reason: "unknown-decision" })
     }
@@ -488,32 +483,28 @@ pub fn JevClient.evaluate_bundle(mut client: JevClient, contract: Contract, bund
 // Explicit discovery: one GET /v1/models through the client's transport,
 // cached for MODEL_CACHE_TTL_NS against the client's origin/profile/model
 // identity. Evaluation never calls this implicitly.
-pub fn JevClient.models(mut client: JevClient) -> Result<ModelCatalog, ClientError> needs { std.sys.Clock } {
-    match client.binding {
-        .Profile { .. } => {
-            .Err(.SecurityGate { reason: "live transport is not activated in 0.3.0" })
-        },
-        .Offline => {
-            let identity = profile_identity(client.binding)
-            let now = std.sys.Clock.now()
-            if client.cache.identity == identity && !client.cache.cards.is_empty() && now - client.cache.fetched_at_ns < MODEL_CACHE_TTL_NS {
-                return .Ok(ModelCatalog { models: client.cache.cards.clone(), capabilities: client_capabilities() })
-            }
-            let request = match typesafe_models_request() {
-                .Ok(request) => request,
-                .Err(failure) => return .Err(.Transport(failure)),
-            }
-            let response = client_send(mut client, move request)?
-            let cards = match decode_models_response(response.body) {
-                .Ok(cards) => cards,
-                .Err(error) => return .Err(.Wire(error)),
-            }
-            client.cache.cards = cards.clone()
-            client.cache.fetched_at_ns = now
-            client.cache.identity = identity
-            .Ok(ModelCatalog { models: cards, capabilities: client_capabilities() })
-        },
+pub fn JevClient.models(mut client: JevClient) -> Result<ModelCatalog, ClientError> needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    // Discovery works for profile and injected clients alike; the transport
+    // gate and credential resolution at the send boundary decide what leaves
+    // the machine, and evaluation never calls this implicitly.
+    let identity = profile_identity(client.binding)
+    let now = std.sys.Clock.now()
+    if client.cache.identity == identity && !client.cache.cards.is_empty() && now - client.cache.fetched_at_ns < MODEL_CACHE_TTL_NS {
+        return .Ok(ModelCatalog { models: client.cache.cards.clone(), capabilities: client_capabilities() })
     }
+    let request = match typesafe_models_request() {
+        .Ok(request) => request,
+        .Err(failure) => return .Err(.Transport(failure)),
+    }
+    let response = client_send(mut client, move request)?
+    let cards = match decode_models_response(response.body) {
+        .Ok(cards) => cards,
+        .Err(error) => return .Err(.Wire(error)),
+    }
+    client.cache.cards = cards.clone()
+    client.cache.fetched_at_ns = now
+    client.cache.identity = identity
+    .Ok(ModelCatalog { models: cards, capabilities: client_capabilities() })
 }
 const SDK_NOUL_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
 const SDK_CHOICE_BODY: str = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"choice\",\"choice\":\"low\",\"confidence\":0.8,\"probabilities\":{\"low\":0.8,\"high\":0.2}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
@@ -546,7 +537,7 @@ priv fn contract_body(contract_text: str, decision_name: str, state: std.json.Va
     }
 }
 
-test "sdk noul matches the contract request path" {
+test "sdk noul matches the contract request path" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let text = "[decision.result]\ntype = 'noul'\nquestion = 'Is this a billing issue?'\n"
     let state: std.json.Value = .Str { value: "My invoice is wrong." }
     let .Some(expected) = contract_body(text, "result", state, .None) else {
@@ -582,7 +573,7 @@ test "sdk noul matches the contract request path" {
     }
 }
 
-test "sdk choice validates the domain and matches the contract request path" {
+test "sdk choice validates the domain and matches the contract request path" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let client = scripted_client([])
     assert JevClient.choice(mut client, "Pick one?", ["only"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "choice-domain" })
     assert JevClient.choice(mut client, "Pick one?", ["a", "a"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "duplicate-choice" })
@@ -617,7 +608,7 @@ test "sdk choice validates the domain and matches the contract request path" {
     }
 }
 
-test "sdk score validates level bounds and matches the contract request path" {
+test "sdk score validates level bounds and matches the contract request path" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let client = scripted_client([])
     assert JevClient.score(mut client, "Score it?", [], "ctx", .None, .None) is .Err(.InvalidInput { reason: "score-levels" })
     assert JevClient.score(mut client, "Score it?", ["a", "a"], "ctx", .None, .None) is .Err(.InvalidInput { reason: "duplicate-score-level" })
@@ -655,7 +646,7 @@ priv fn tiny_png() -> Vec<u8> {
     std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAHElEQVR4nGP4TyJgoKcGBgbsaFQDfTUQB4aDBgDAen2fpitsVAAAAABJRU5ErkJggg==", std.enc.Base64.Standard) ?? []
 }
 
-test "sdk box validates the asset and reports no detection" {
+test "sdk box validates the asset and reports no detection" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let client = scripted_client([])
     let bad = JevClient.box(mut client, "Locate it?", "photo", "png", b"not-an-image", "ctx", .None, .None)
     assert bad is .Err(.InvalidInput { reason: "image" })
@@ -688,7 +679,7 @@ test "sdk box validates the asset and reports no detection" {
     assert outcome is .Ok(.NoDetection)
 }
 
-test "sdk distinguishes ungated, accepted and rejected judgments" {
+test "sdk distinguishes ungated, accepted and rejected judgments" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let accepting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.5 }
     let rejecting = PolicyContract { name: "minimum", kind: .ProbabilityAtLeast, threshold: 0.95 }
 
@@ -724,7 +715,7 @@ test "sdk distinguishes ungated, accepted and rejected judgments" {
     }
 }
 
-test "sdk evaluate rejects unknown decisions and bundles by type" {
+test "sdk evaluate rejects unknown decisions and bundles by type" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let text = "[decision.result]\ntype = 'noul'\nquestion = 'Q'\n"
     let .Ok(compiled) = compile_contract(text) else {
         assert false
@@ -736,7 +727,7 @@ test "sdk evaluate rejects unknown decisions and bundles by type" {
     assert outcome is .Err(.InvalidInput { reason: "unknown-decision" })
 }
 
-test "sdk bundle evaluation is atomic through one request" {
+test "sdk bundle evaluation is atomic through one request" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let text = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\npolicy = 'floor'\n\n[decision.triage.questions.safety]\ntype = 'noul'\nquestion = 'Is the action safe?'\n\n[decision.triage.questions.risk]\ntype = 'noul'\nquestion = 'Is the risk acceptable?'\n\n[policy.floor]\ntype = 'probability'\nat_least = 0.95\n"
     let .Ok(compiled) = compile_contract(text) else {
         assert false
@@ -779,7 +770,7 @@ test "sdk bundle evaluation is atomic through one request" {
     }
 }
 
-test "sdk discovery is explicit, cached and identity bound" {
+test "sdk discovery is explicit, cached and identity bound" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.Clock.Test } {
         let steps: Vec<ScriptedStep> = []
         steps.push(respond(200, SDK_MODELS_BODY))
@@ -840,7 +831,7 @@ test "sdk discovery is explicit, cached and identity bound" {
     }
 }
 
-test "sdk model selection uses explicit then contract then profile default" {
+test "sdk model selection uses explicit then contract then profile default" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let text = "[decision.result]\ntype = 'noul'\nquestion = 'Q?'\nmodel = 'contract-model'\n"
     let state: std.json.Value = .Str { value: "ctx" }
     let .Some(explicit_body) = contract_body(text, "result", state, .Some("explicit-model")) else {
@@ -903,7 +894,7 @@ test "sdk model selection uses explicit then contract then profile default" {
     assert select_model(.Profile { name: "personal", origin: "https://api.typesafe.ai", model: .Some("profile-model") }, .None, .None) == .Some("profile-model")
 }
 
-test "sdk malformed and failed responses stay typed" {
+test "sdk malformed and failed responses stay typed" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let steps: Vec<ScriptedStep> = []
     steps.push(respond(200, "not json"))
     let client = scripted_client(steps)
@@ -928,7 +919,7 @@ test "sdk malformed and failed responses stay typed" {
     assert outcome is .Err(.Transport(_))
 }
 
-test "sdk from_profile validates locally and stays fail closed" {
+test "sdk from_profile validates locally and stays fail closed" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("bloodjev-sdk") catch {
             _ => {
@@ -964,14 +955,14 @@ test "sdk from_profile validates locally and stays fail closed" {
                 return
             },
         }
-        // Operations fail closed with the security gate before any network,
-        // credential or request work.
+        // The transport gate is a release constant and fails closed before
+        // any network, credential or request work (docs/activation-plan.md).
         match JevClient.noul(mut client, "Q?", "ctx", .None, .None) {
-            .Err(.SecurityGate { .. }) => (),
+            .Err(.Transport(.TlsUnavailable { .. })) => (),
             _ => assert false,
         }
         match JevClient.models(mut client) {
-            .Err(.SecurityGate { .. }) => (),
+            .Err(.Transport(.TlsUnavailable { .. })) => (),
             _ => assert false,
         }
 

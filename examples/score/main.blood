@@ -4,7 +4,7 @@ namespace bloodjev
 // policy threshold. The score value is the distribution's expected level, so
 // the typed result and its probabilities always agree.
 
-priv fn example_score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> {
+priv fn example_score(mut client: JevClient, question: str, move levels: Vec<str>, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match JevClient.score(mut client, question, levels, context, .None, policy) {
         .Ok(.Ungated(judgment)) => {
             match judgment {
@@ -23,7 +23,7 @@ priv fn example_score(mut client: JevClient, question: str, move levels: Vec<str
     }
 }
 
-test "example score returns the typed expected level" {
+test "example score returns the typed expected level" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.3,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body: body.clone(), headers: [] })
@@ -50,7 +50,7 @@ test "example score returns the typed expected level" {
     assert rejected.contains("rejected: confidence_below_minimum")
 }
 
-test "example score rejects inconsistent model output" {
+test "example score rejects inconsistent model output" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     // A score value that contradicts its own distribution is malformed wire
     // output and fails closed instead of being normalized away.
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.9,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"

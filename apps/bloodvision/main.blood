@@ -137,11 +137,11 @@ fn bloodvision_usage_label(label: str) -> str {
     }
 }
 
-priv fn run_bloodvision(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodvision(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodvision_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodvision_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodvision_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodvision", "multimodal inspection with escaped self-contained SVG overlays", [
             "red-component",
@@ -161,7 +161,7 @@ pub fn run_bloodvision_source(case_name: str, move source: DemoSource) -> Result
     bloodvision_run_state(case_name, move source, state_text)
 }
 
-fn bloodvision_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn bloodvision_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let outcome = demo_evaluate_source(move source, BLOODVISION_CONTRACT, state_text)
     let evaluation = match outcome {
@@ -182,7 +182,7 @@ fn bloodvision_run_state(case_name: str, move source: DemoSource, state_text: st
 // fields `image` (local path) and `context`. The image is validated locally;
 // live uploads require explicit consent and are blocked while the transport
 // gate is closed.
-pub fn run_bloodvision_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodvision_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -207,7 +207,7 @@ pub fn run_bloodvision_custom(move source: DemoSource, move app: AppOptions) -> 
     bloodvision_run_state("custom", move source, state_text)
 }
 
-test "bloodvision maps known geometry to the expected pixel rectangles" {
+test "bloodvision maps known geometry to the expected pixel rectangles" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let .Ok(report) = run_bloodvision("red-component", root) else {
@@ -229,7 +229,7 @@ test "bloodvision maps known geometry to the expected pixel rectangles" {
     }
 }
 
-test "bloodvision renders multiple boxes and no-detection without overlays" {
+test "bloodvision renders multiple boxes and no-detection without overlays" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let .Ok(two) = run_bloodvision("two-components", root) else {
@@ -249,7 +249,7 @@ test "bloodvision renders multiple boxes and no-detection without overlays" {
     }
 }
 
-test "bloodvision fails closed on invalid coordinates and asset problems" {
+test "bloodvision fails closed on invalid coordinates and asset problems" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let .Ok(invalid) = run_bloodvision("invalid-coordinates", root) else {
@@ -273,7 +273,7 @@ test "bloodvision fails closed on invalid coordinates and asset problems" {
     }
 }
 
-test "bloodvision escapes markup and never turns text into svg elements" {
+test "bloodvision escapes markup and never turns text into svg elements" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let .Ok(report) = run_bloodvision("markup", root) else {
@@ -287,7 +287,7 @@ test "bloodvision escapes markup and never turns text into svg elements" {
 }
 
 
-test "bloodvision custom real input renders the overlay from local media" {
+test "bloodvision custom real input renders the overlay from local media" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let app = AppOptions {
@@ -305,7 +305,7 @@ test "bloodvision custom real input renders the overlay from local media" {
     }
 }
 
-test "bloodvision custom real input validates media and escapes markup" {
+test "bloodvision custom real input validates media and escapes markup" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodvision"
         let missing = AppOptions { context: .Some("{\"context\":\"no image\"}"), input_text: .None, model: .None }
@@ -328,7 +328,7 @@ test "bloodvision custom real input validates media and escapes markup" {
     }
 }
 
-test "bloodvision custom live path keeps consent and no-detection handling" {
+test "bloodvision custom live path keeps consent and no-detection handling" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-preview\",\"answers\":{\"anomaly\":{\"type\":\"noul\",\"noul\":0.1},\"category\":{\"type\":\"choice\",\"choice\":\"other\",\"confidence\":0.625,\"probabilities\":{\"connector\":0.125,\"other\":0.625,\"resistor\":0.125,\"switch\":0.125}},\"condition\":{\"type\":\"score\",\"score\":1.25,\"confidence\":0.5,\"legend\":{\"0\":\"good\",\"1\":\"worn\",\"2\":\"damaged\"},\"probabilities\":{\"0\":0.25,\"1\":0.25,\"2\":0.5}},\"locate_primary\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.6,\"left\":0.1,\"right\":0.5},\"confidence\":0.9},\"locate_secondary\":{\"type\":\"box\",\"box\":{\"top\":0.3,\"bottom\":0.7,\"left\":0.6,\"right\":0.9},\"confidence\":0.8}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []

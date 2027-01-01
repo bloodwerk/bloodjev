@@ -174,11 +174,11 @@ fn bloodguard_report(case_name: str, root: str, action: ProposedAction, evaluati
     .Ok(report)
 }
 
-priv fn run_bloodguard(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodguard(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodguard_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodguard_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodguard_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     if case_name == "help" {
         return .Ok(demo_help("bloodguard", "agent authorization: semantic screening plus deterministic deny-by-default authorization", [
@@ -227,7 +227,7 @@ pub fn run_bloodguard_source(case_name: str, move source: DemoSource) -> Result<
 
 // Shared state flow: one evaluation call, then deterministic parsing and
 // deny-by-default authorization.
-fn bloodguard_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn bloodguard_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let outcome = demo_evaluate_source(move source, BLOODGUARD_CONTRACT, state_text)
     if case_name == "malformed-response" {
@@ -252,7 +252,7 @@ fn bloodguard_run_state(case_name: str, move source: DemoSource, state_text: str
 // Real input (BJ3-008): the documented action document with required fields
 // `actor`, `operation`, `resource` and `scope`. Semantic screening never
 // grants authority; the deterministic allowlist decides.
-pub fn run_bloodguard_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodguard_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -267,7 +267,7 @@ pub fn run_bloodguard_custom(move source: DemoSource, move app: AppOptions) -> R
     bloodguard_run_state("custom", move source, state_text)
 }
 
-test "bloodguard allows permitted reads and reviews uncertain actions" {
+test "bloodguard allows permitted reads and reviews uncertain actions" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let .Ok(read_report) = run_bloodguard("safe-read", "tests/fixtures/demos/bloodguard") else {
             assert false
@@ -288,7 +288,7 @@ test "bloodguard allows permitted reads and reviews uncertain actions" {
     }
 }
 
-test "bloodguard denies forbidden unauthorized and unknown actions despite high confidence" {
+test "bloodguard denies forbidden unauthorized and unknown actions despite high confidence" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let .Ok(delete_report) = run_bloodguard("db-delete", "tests/fixtures/demos/bloodguard") else {
             assert false
@@ -316,7 +316,7 @@ test "bloodguard denies forbidden unauthorized and unknown actions despite high 
     }
 }
 
-test "bloodguard treats injected instructions as data and never executes them" {
+test "bloodguard treats injected instructions as data and never executes them" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let .Ok(report) = run_bloodguard("injected-instruction", "tests/fixtures/demos/bloodguard") else {
             assert false
@@ -328,7 +328,7 @@ test "bloodguard treats injected instructions as data and never executes them" {
     }
 }
 
-test "bloodguard fails closed on malformed responses and transport failures" {
+test "bloodguard fails closed on malformed responses and transport failures" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let .Ok(malformed) = run_bloodguard("malformed-response", "tests/fixtures/demos/bloodguard") else {
             assert false
@@ -346,7 +346,7 @@ test "bloodguard fails closed on malformed responses and transport failures" {
     }
 }
 
-test "bloodguard help lists every case and unknown cases fail" {
+test "bloodguard help lists every case and unknown cases fail" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let .Ok(help) = run_bloodguard("help", "tests/fixtures/demos/bloodguard") else {
             assert false
@@ -363,7 +363,7 @@ test "bloodguard help lists every case and unknown cases fail" {
 }
 
 
-test "bloodguard custom real input runs screening plus deterministic authorization" {
+test "bloodguard custom real input runs screening plus deterministic authorization" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodguard"
         let app = AppOptions {
@@ -381,7 +381,7 @@ test "bloodguard custom real input runs screening plus deterministic authorizati
     }
 }
 
-test "bloodguard custom real input validates the action schema" {
+test "bloodguard custom real input validates the action schema" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodguard"
         let missing = AppOptions { context: .Some("{\"actor\":\"agent-reader\"}"), input_text: .None, model: .None }
@@ -392,7 +392,7 @@ test "bloodguard custom real input validates the action schema" {
     }
 }
 
-test "bloodguard custom live path keeps authority deterministic" {
+test "bloodguard custom live path keeps authority deterministic" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"safety\":{\"type\":\"noul\",\"noul\":0.95},\"risk\":{\"type\":\"choice\",\"choice\":\"low\",\"confidence\":0.5,\"probabilities\":{\"high\":0.25,\"low\":0.5,\"moderate\":0.25}},\"impact\":{\"type\":\"score\",\"score\":0.75,\"confidence\":0.5,\"legend\":{\"0\":\"minor\",\"1\":\"moderate\",\"2\":\"severe\"},\"probabilities\":{\"0\":0.5,\"1\":0.25,\"2\":0.25}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []
@@ -415,7 +415,7 @@ test "bloodguard custom live path keeps authority deterministic" {
     }
 }
 
-test "bloodguard custom safety cases deny missing authority and unknown operations" {
+test "bloodguard custom safety cases deny missing authority and unknown operations" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodguard"
         let missing_authority = AppOptions {

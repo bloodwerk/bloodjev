@@ -128,11 +128,11 @@ fn bloodrouter_report(case_name: str, root: str, request_text: str, evaluation: 
     .Ok(report)
 }
 
-priv fn run_bloodrouter(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodrouter(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodrouter_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodrouter_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodrouter_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodrouter", "exhaustive semantic dispatch with confidence routing", [
             "billing",
@@ -154,7 +154,7 @@ pub fn run_bloodrouter_source(case_name: str, move source: DemoSource) -> Result
     bloodrouter_run_state(case_name, move source, state_text)
 }
 
-fn bloodrouter_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn bloodrouter_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let request_text = state_text
     let outcome = demo_evaluate_source(move source, BLOODROUTER_CONTRACT, state_text)
@@ -170,7 +170,7 @@ fn bloodrouter_run_state(case_name: str, move source: DemoSource, state_text: st
 
 // Real input (BJ3-008): the documented state document is a JSON string with
 // the ticket text. Dispatch stays typed and allowlisted and always dry-runs.
-pub fn run_bloodrouter_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodrouter_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -191,7 +191,7 @@ pub fn run_bloodrouter_custom(move source: DemoSource, move app: AppOptions) -> 
     bloodrouter_run_state("custom", move source, state_text)
 }
 
-test "bloodrouter routes every known category to its handler exactly once" {
+test "bloodrouter routes every known category to its handler exactly once" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let .Ok(billing) = run_bloodrouter("billing", root) else {
@@ -227,7 +227,7 @@ test "bloodrouter routes every known category to its handler exactly once" {
     }
 }
 
-test "bloodrouter sends ties and low confidence to review without handlers" {
+test "bloodrouter sends ties and low confidence to review without handlers" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let .Ok(ambiguous) = run_bloodrouter("ambiguous", root) else {
@@ -247,7 +247,7 @@ test "bloodrouter sends ties and low confidence to review without handlers" {
     }
 }
 
-test "bloodrouter fails closed on unknown labels and malformed distributions" {
+test "bloodrouter fails closed on unknown labels and malformed distributions" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let .Ok(unknown) = run_bloodrouter("unknown-label", root) else {
@@ -271,7 +271,7 @@ test "bloodrouter fails closed on unknown labels and malformed distributions" {
     }
 }
 
-test "bloodrouter handles unicode requests and renders the probability chart" {
+test "bloodrouter handles unicode requests and renders the probability chart" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let .Ok(unicode) = run_bloodrouter("unicode", root) else {
@@ -286,7 +286,7 @@ test "bloodrouter handles unicode requests and renders the probability chart" {
 }
 
 
-test "bloodrouter custom real input routes through the typed allowlist" {
+test "bloodrouter custom real input routes through the typed allowlist" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let app = AppOptions { context: .Some("\"I was charged twice for my subscription this month\""), input_text: .None, model: .None }
@@ -300,7 +300,7 @@ test "bloodrouter custom real input routes through the typed allowlist" {
     }
 }
 
-test "bloodrouter custom real input validates the ticket document" {
+test "bloodrouter custom real input validates the ticket document" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodrouter"
         let malformed = AppOptions { context: .Some("{\"ticket\":\"x\"}"), input_text: .None, model: .None }
@@ -311,7 +311,7 @@ test "bloodrouter custom real input validates the ticket document" {
     }
 }
 
-test "bloodrouter custom live path dispatches only allowlisted dry runs" {
+test "bloodrouter custom live path dispatches only allowlisted dry runs" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"ambiguous\":{\"type\":\"noul\",\"noul\":0.1},\"category\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.875,\"probabilities\":{\"billing\":0.875,\"engineering\":0.0625,\"general\":0.03125,\"operations\":0.03125}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []

@@ -12,7 +12,7 @@ fn demo_read_input(path: str) -> Result<str, CliOutput> needs { std.sys.Fs } {
     }
     .Ok("${text}")
 }
-fn run_demo_command(request: CliRequest) -> CliOutput needs { std.sys.Fs } {
+fn run_demo_command(request: CliRequest) -> CliOutput needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     // Application input is one JSON document via `--input FILE` or
     // `--context JSON`; the app parses and validates its own schema.
     if request.question is .Some(_) || request.image_path is .Some(_) || !request.choices.is_empty() || request.dir_path is .Some(_) || request.use_stdin {

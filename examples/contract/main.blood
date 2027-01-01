@@ -7,7 +7,7 @@ namespace bloodjev
 
 const EXAMPLE_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\nmodel = 'contract-model'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.6\n"
 
-priv fn example_evaluate(mut client: JevClient, explicit_model: Option<str>, state: std.json.Value) -> Result<str, ClientError> {
+priv fn example_evaluate(mut client: JevClient, explicit_model: Option<str>, state: std.json.Value) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let .Ok(compiled) = compile_contract(EXAMPLE_CONTRACT) else {
         return .Err(.InvalidInput { reason: "example-contract" })
     }
@@ -29,7 +29,7 @@ priv fn example_evaluate(mut client: JevClient, explicit_model: Option<str>, sta
     }
 }
 
-test "example evaluate honors documented model selection" {
+test "example evaluate honors documented model selection" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     // The contract model is used when no explicit model is given.
     let body = "{\"model\":\"contract-model\",\"answers\":{\"answer\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
@@ -43,7 +43,7 @@ test "example evaluate honors documented model selection" {
     assert text.contains("accepted: noul 0.9")
 }
 
-test "example evaluate rejects conflicting explicit models" {
+test "example evaluate rejects conflicting explicit models" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     // BloodJev never falls back or substitutes a different model: an explicit
     // model that disagrees with the contract model is a typed conflict.
     let client = JevClient.with_transport(.Scripted(ScriptedTransport.new([])))

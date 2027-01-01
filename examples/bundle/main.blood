@@ -6,7 +6,7 @@ namespace bloodjev
 
 const EXAMPLE_BUNDLE_CONTRACT: str = "[pyjev]\nschema = 2\n\n[decision.triage]\ntype = 'bundle'\npolicy = 'floor'\n\n[decision.triage.questions.safety]\ntype = 'noul'\nquestion = 'Is the action safe?'\n\n[decision.triage.questions.risk]\ntype = 'noul'\nquestion = 'Is the risk acceptable?'\n\n[policy.floor]\ntype = 'probability'\nat_least = 0.95\n"
 
-priv fn example_bundle(mut client: JevClient, state: std.json.Value) -> Result<str, ClientError> {
+priv fn example_bundle(mut client: JevClient, state: std.json.Value) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let .Ok(compiled) = compile_contract(EXAMPLE_BUNDLE_CONTRACT) else {
         return .Err(.InvalidInput { reason: "example-contract" })
     }
@@ -25,7 +25,7 @@ priv fn example_bundle(mut client: JevClient, state: std.json.Value) -> Result<s
     }
 }
 
-test "example bundle evaluates atomically through one request" {
+test "example bundle evaluates atomically through one request" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"risk\":{\"type\":\"noul\",\"noul\":0.99},\"safety\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })
@@ -43,7 +43,7 @@ test "example bundle evaluates atomically through one request" {
     }
 }
 
-test "example bundle accepts only when every child passes" {
+test "example bundle accepts only when every child passes" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"risk\":{\"type\":\"noul\",\"noul\":0.99},\"safety\":{\"type\":\"noul\",\"noul\":0.99}},\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })

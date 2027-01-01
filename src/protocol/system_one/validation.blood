@@ -100,7 +100,7 @@ fn number_f64(field: str, value: std.json.Value) -> Result<f64, WireError> {
     }
 }
 
-fn number_u64(field: str, value: std.json.Value) -> Result<u64, WireError> {
+pub fn number_u64(field: str, value: std.json.Value) -> Result<u64, WireError> {
     match value {
         .Number { value: number } => {
             let parsed = std.num.parse_u64(number.text) catch {

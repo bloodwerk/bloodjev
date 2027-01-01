@@ -26,6 +26,7 @@ enum CliAction {
     Locate,
     DemoList,
     DemoRun,
+    Playground,
     Help,
 }
 

@@ -124,6 +124,7 @@ screening (BloodSentinel) is defense-in-depth, not a security boundary.
 | [docs/showcase.md](docs/showcase.md) | showcase index with expected outputs |
 | [docs/compatibility.md](docs/compatibility.md) | historical evidence and current results |
 | [docs/release-notes-0.2.0.md](docs/release-notes-0.2.0.md) | proposed 0.2.0 notes and remaining risks |
+| [docs/package-installation.md](docs/package-installation.md) | verified local consumption, blocked registry publication, native dependencies and platform support |
 | [CHANGELOG.md](CHANGELOG.md) | change log |
 
 ## Limitations

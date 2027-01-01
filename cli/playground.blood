@@ -1,0 +1,729 @@
+namespace bloodjev
+
+// Terminal playground (BJ3-009): an explicit, line-oriented session over the
+// JevClient facade. Nothing executes on typing or on provider/model changes;
+// only `:execute` makes a provider call. Inputs are retained across failed
+// and cancelled calls, uploads require explicit consent, and exports happen
+// only on explicit request and are sanitized (no auth headers, no secrets, no
+// raw state). The web UI is an optional follow-up and is not part of 0.3.0.
+
+pub struct PlaygroundSession {
+    pub client: JevClient
+    pub provider_label: str
+    pub live: bool
+    pub kind: str
+    pub model: Option<str>
+    pub question: str
+    pub context: str
+    pub choices: Vec<str>
+    pub image_path: str
+    pub policy_threshold: Option<f64>
+    pub upload_confirmed: bool
+    pub cancel_requested: bool
+    pub calls: u64
+    pub last_status: str
+    pub last_reason: str
+}
+
+const PLAYGROUND_EXPORT_DIR: str = "artifacts/playground"
+
+priv fn playground_help() -> str {
+    "playground commands (nothing executes until :execute)\n  :help                         show this help\n  :show                         show current inputs and budget\n  :provider script|typesafe     report provider selection (restart to change)\n  :model ID                     set the model override (no call)\n  :kind noul|choice|score|box   select the decision kind (no call)\n  :question TEXT                set the question\n  :context TEXT                 set the context\n  :choices a,b,c                set the choice set (kind choice)\n  :image FILE                   set the image asset (kind box)\n  :policy 0.9|none             set or clear the policy threshold\n  :confirm-upload yes           consent to live image upload\n  :cancel                       cancel the next execute before it is sent\n  :execute                      run exactly one provider call\n  :export contract              write the nonsecret contract (explicit)\n  :export evidence              write sanitized evidence (explicit)\n  :clear                        reset inputs (no call)\n  :quit                         leave the playground\nlimits: question 4096 bytes, context 65536 bytes, choices 2..255 of 256 bytes, image 4 MiB.\nexports land in ${PLAYGROUND_EXPORT_DIR}/ and never contain auth headers or secrets."
+}
+
+priv fn playground_show(session: PlaygroundSession) -> str {
+    let threshold = match session.policy_threshold {
+        .Some(value) => std.text.show(value),
+        .None => "none",
+    }
+    let image = if session.image_path.trim().is_empty() { "none" } else { session.image_path }
+    "provider: ${session.provider_label}\nkind: ${session.kind}\nmodel: ${match session.model { .Some(value) => value, .None => "(profile default)" }}\nquestion: ${if session.question.trim().is_empty() { "(unset)" } else { session.question }}\ncontext: ${if session.context.trim().is_empty() { "(unset)" } else { "(set)" }}\nchoices: ${std.text.show(session.choices.len())}\nimage: ${image}\npolicy threshold: ${threshold}\nupload consent: ${if session.upload_confirmed { "given" } else { "not given" }}\nrequest budget: 1 provider call per :execute; session calls: ${std.text.show(session.calls)}"
+}
+
+// The exported contract is the nonsecret decision spec only: kind, question,
+// choices and the optional policy threshold.
+priv fn playground_contract_text(session: PlaygroundSession) -> str {
+    let mut_text = "[pyjev]\nschema = 2\n\n[decision.playground]\ntype = '${session.kind}'\nquestion = '${session.question}'\n"
+    let text = mut_text
+    let content = text
+    if session.kind == "choice" {
+        content = "${content}\n[decision.playground.options]\n"
+        for choice in session.choices {
+            content = "${content}${choice} = '${choice}'\n"
+        }
+    }
+    if session.policy_threshold is .Some(threshold) {
+        content = "${content}\n[policy.playground]\ntype = 'probability'\nat_least = ${std.text.show(threshold)}\n"
+        content = "${content}"
+    }
+    content
+}
+
+priv fn playground_policy(session: PlaygroundSession) -> Option<PolicyContract> {
+    match session.policy_threshold {
+        .Some(threshold) => {
+            let kind = if session.kind == "noul" {
+                PolicyKind.ProbabilityAtLeast
+            } else {
+                PolicyKind.Confidence
+            }
+            .Some(PolicyContract { name: "playground", kind, threshold })
+        },
+        .None => .None,
+    }
+}
+
+priv fn playground_error_text(error: ClientError) -> str {
+    match error {
+        .Config(_) => "config.unavailable",
+        .CredentialUnavailable { .. } => "credential.unavailable",
+        .SecurityGate { .. } => "live.transport_not_activated",
+        .InvalidInput { reason } => "input.${reason}",
+        .UnsupportedCapability { reason } => "capability.${reason}",
+        .Transport(failure) => evaluation_error_code(.Transport(failure.clone())),
+        .Api { status, .. } => "api.status_${status}",
+        .Wire(_) => "wire.invalid_response",
+        .Policy(_) => "policy.incompatible",
+    }
+}
+
+priv fn playground_execute(move session: PlaygroundSession) -> (PlaygroundSession, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    if session.cancel_requested {
+        session.cancel_requested = false
+        session.last_status = "cancelled"
+        session.last_reason = "cancelled before send"
+        return (session, "cancelled before send: zero requests (inputs retained)")
+    }
+    // Every input is validated before any network work.
+    if session.question.trim().is_empty() {
+        return (session, "error: question is required (set :question TEXT); zero requests")
+    }
+    if session.question.len() > 4096 {
+        return (session, "error: question exceeds 4096 bytes; zero requests")
+    }
+    if session.kind == "choice" {
+        if session.choices.len() < 2 || session.choices.len() > 255 {
+            return (session, "error: choice requires 2..255 choices (set :choices a,b); zero requests")
+        }
+    }
+    if session.kind == "box" {
+        if session.image_path.trim().is_empty() {
+            return (session, "error: box requires an image (set :image FILE); zero requests")
+        }
+        if session.live && !session.upload_confirmed {
+            return (session, "consent required: ${session.image_path} would be uploaded to ${session.provider_label}; run :confirm-upload yes first (zero requests)")
+        }
+    }
+    let policy = playground_policy(session)
+    let start = std.sys.Clock.now()
+    let (disposition, summary, failed) = if session.kind == "noul" {
+        match JevClient.noul(mut session.client, session.question, session.context, session.model, policy) {
+            .Ok(.Ungated(judgment)) => ("ungated (informational)", judgment_line("value", judgment), false),
+            .Ok(.Accepted(judgment)) => ("accepted", judgment_line("value", judgment), false),
+            .Ok(.Rejected(reason)) => ("rejected", "rejection: ${policy_rejection_code(reason)}", false),
+            .Err(error) => ("error", playground_error_text(error), true),
+        }
+    } else if session.kind == "choice" {
+        match JevClient.choice(mut session.client, session.question, session.choices.clone(), session.context, session.model, policy) {
+            .Ok(.Ungated(judgment)) => ("ungated (informational)", judgment_line("value", judgment), false),
+            .Ok(.Accepted(judgment)) => ("accepted", judgment_line("value", judgment), false),
+            .Ok(.Rejected(reason)) => ("rejected", "rejection: ${policy_rejection_code(reason)}", false),
+            .Err(error) => ("error", playground_error_text(error), true),
+        }
+    } else if session.kind == "score" {
+        // The documented two-level minor/major legend, same as `bloodjev score`.
+        let levels: Vec<str> = []
+        levels.push("minor")
+        levels.push("major")
+        match JevClient.score(mut session.client, session.question, levels, session.context, session.model, policy) {
+            .Ok(.Ungated(judgment)) => ("ungated (informational)", judgment_line("value", judgment), false),
+            .Ok(.Accepted(judgment)) => ("accepted", judgment_line("value", judgment), false),
+            .Ok(.Rejected(reason)) => ("rejected", "rejection: ${policy_rejection_code(reason)}", false),
+            .Err(error) => ("error", playground_error_text(error), true),
+        }
+    } else {
+        let data = std.sys.Fs.read_regular_bounded(session.image_path, CLI_MAX_IMAGE_BYTES) catch {
+            std.sys.IoError { .. } => return (session, "error: cannot read image asset (inputs retained); zero requests"),
+        }
+        let format = if session.image_path.ends_with(".png") {
+            "png"
+        } else if session.image_path.ends_with(".jpg") || session.image_path.ends_with(".jpeg") {
+            "jpeg"
+        } else {
+            return (session, "error: image must be .png or .jpeg (inputs retained); zero requests")
+        }
+        match JevClient.box(mut session.client, session.question, "playground", format, data.view_of(), session.context, session.model, policy) {
+            .Ok(.NoDetection) => ("no detection", "no detection (documented result)", false),
+            .Ok(.Ungated(result)) => ("ungated (informational)", judgment_line("value", .Box(result)), false),
+            .Ok(.Accepted(result)) => ("accepted", judgment_line("value", .Box(result)), false),
+            .Ok(.Rejected(reason)) => ("rejected", "rejection: ${policy_rejection_code(reason)}", false),
+            .Err(error) => ("error", playground_error_text(error), true),
+        }
+    }
+    let elapsed = std.sys.Clock.now() - start
+    let latency_ms = elapsed / 1000000
+    session.calls = session.calls + 1
+    session.last_status = disposition.clone()
+    session.last_reason = if failed || disposition == "rejected" { summary.clone() } else { "" }
+    let tail = "\nprovenance: ${session.provider_label}\nlatency: ${std.text.show(latency_ms)} ms (rounded)\nrequest count: 1 (this call); session calls: ${std.text.show(session.calls)}"
+    if failed {
+        return (session, "error: ${summary} (inputs retained)${tail}")
+    }
+    (session, "result: ${summary}\npolicy disposition: ${disposition}${tail}")
+}
+
+priv fn playground_export_evidence(session: PlaygroundSession) -> Result<str, str> needs { std.sys.Fs } {
+    let contract_text = playground_contract_text(session)
+    let fingerprint = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(contract_text)))
+    let mut_identity = std.bytes.Bytes.new()
+    mut_identity.push_bytes(std.bytes.of_str(session.kind))
+    mut_identity.push_bytes(std.bytes.of_str(session.question))
+    mut_identity.push_bytes(std.bytes.of_str(session.context))
+    for choice in session.choices {
+        mut_identity.push_bytes(std.bytes.of_str(choice))
+    }
+    let request_identity = std.enc.hex_str(std.crypto.sha256(mut_identity.view_of()))
+    let kinds: Vec<str> = []
+    kinds.push(session.kind.clone())
+    let input = RecordInput {
+        contract_fingerprint: fingerprint,
+        request_identity,
+        state_identity: .None,
+        provider: session.provider_label.clone(),
+        model: session.model.clone(),
+        provenance: "playground/export",
+        decision: .Some("playground"),
+        status: session.last_status.clone(),
+        reason: match session.last_reason.trim().is_empty() {
+            true => .None,
+            false => .Some(session.last_reason.clone()),
+        },
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: match playground_policy(session) {
+            .Some(contract) => .Some(PolicyRecord {
+                name: contract.name.clone(),
+                kind: match contract.kind {
+                    .Confidence => "confidence",
+                    .ProbabilityAtLeast => "probability_at_least",
+                    .ProbabilityAtMost => "probability_at_most",
+                },
+                threshold: contract.threshold,
+            }),
+            .None => .None,
+        },
+        usage: .None,
+    }
+    // Metadata only: sanitized evidence, never raw state, values or headers.
+    let line = match write_record(input, .MetadataOnly, false, .None, .None, .None) {
+        .Ok(line) => line,
+        .Err(_) => return .Err("cannot encode evidence record"),
+    }
+    std.sys.Fs.make_dir_all(PLAYGROUND_EXPORT_DIR) catch {
+        std.sys.IoError { .. } => return .Err("cannot create ${PLAYGROUND_EXPORT_DIR}"),
+    }
+    match append_record("${PLAYGROUND_EXPORT_DIR}/evidence.jsonl", line) {
+        .Ok(_) => .Ok("evidence appended (metadata only): ${PLAYGROUND_EXPORT_DIR}/evidence.jsonl\nno auth headers, secrets or raw state are exported"),
+        .Err(_) => .Err("cannot append evidence record"),
+    }
+}
+
+pub fn playground_step(move session: PlaygroundSession, line: str) -> (PlaygroundSession, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    let text = line.trim()
+    if text.is_empty() {
+        return (session, "")
+    }
+    if !text.starts_with(":") {
+        return (session, "error: commands start with ':' (type :help); nothing executed")
+    }
+    let space = text.find(" ") ?? text.len()
+    let command = if space < text.len() { text[0..space] } else { text }
+    let argument = if space < text.len() { text[space + 1..text.len()].trim() } else { "" }
+    if command == ":help" {
+        return (session, playground_help())
+    }
+    if command == ":show" {
+        return (session, playground_show(session))
+    }
+    if command == ":quit" {
+        return (session, "bye")
+    }
+    if command == ":clear" {
+        session.kind = "noul"
+        session.model = .None
+        session.question = ""
+        session.context = ""
+        session.choices = []
+        session.image_path = ""
+        session.policy_threshold = .None
+        session.upload_confirmed = false
+        session.cancel_requested = false
+        return (session, "inputs cleared (zero requests)")
+    }
+    if command == ":cancel" {
+        session.cancel_requested = true
+        return (session, "cancel armed: the next :execute is cancelled before it is sent")
+    }
+    if command == ":confirm-upload" {
+        if argument != "yes" {
+            return (session, "usage: :confirm-upload yes")
+        }
+        session.upload_confirmed = true
+        return (session, "upload consent recorded for ${session.provider_label} (still zero requests until :execute)")
+    }
+    if command == ":provider" {
+        if argument != "fixture" && argument != "typesafe" {
+            return (session, "usage: :provider fixture|typesafe")
+        }
+        return (session, "provider changes are not applied inside a session; restart with --provider ${argument} (zero requests)")
+    }
+    if command == ":kind" {
+        if argument != "noul" && argument != "choice" && argument != "score" && argument != "box" {
+            return (session, "usage: :kind noul|choice|score|box")
+        }
+        session.kind = argument.clone()
+        return (session, "kind set to ${argument} (zero requests)")
+    }
+    if command == ":model" {
+        if argument.trim().is_empty() {
+            return (session, "usage: :model ID")
+        }
+        session.model = .Some(argument.clone())
+        return (session, "model set to ${argument} (zero requests)")
+    }
+    if command == ":question" {
+        if argument.len() > 4096 {
+            return (session, "error: question exceeds 4096 bytes")
+        }
+        session.question = argument.clone()
+        return (session, "question set (zero requests)")
+    }
+    if command == ":context" {
+        if argument.len() > 65536 {
+            return (session, "error: context exceeds 65536 bytes")
+        }
+        session.context = argument.clone()
+        return (session, "context set (zero requests)")
+    }
+    if command == ":choices" {
+        let choices: Vec<str> = []
+        for piece in argument.split(",") {
+            let value = piece.trim()
+            if value.is_empty() || value.len() > 256 {
+                return (session, "error: choices must be nonempty and at most 256 bytes each")
+            }
+            for existing in choices {
+                if existing == value {
+                    return (session, "error: duplicate choice ${value}")
+                }
+            }
+            choices.push(value.clone())
+        }
+        if choices.len() < 2 {
+            return (session, "error: choice requires 2..255 choices")
+        }
+        session.choices = choices
+        return (session, "choices set (zero requests)")
+    }
+    if command == ":image" {
+        if argument.trim().is_empty() || argument.len() > 4096 {
+            return (session, "error: :image FILE requires a path up to 4096 bytes")
+        }
+        session.image_path = argument.clone()
+        session.upload_confirmed = false
+        if session.live {
+            return (session, "image set: ${argument} would be uploaded to ${session.provider_label}; run :confirm-upload yes before :execute (zero requests)")
+        }
+        return (session, "image set (zero requests)")
+    }
+    if command == ":policy" {
+        if argument == "none" {
+            session.policy_threshold = .None
+            return (session, "policy threshold cleared (zero requests)")
+        }
+        let value: f64 = std.num.parse_f64(argument) catch {
+            std.Malformed { .. } => return (session, "usage: :policy 0.9"),
+        }
+        if value < 0.0 || value > 1.0 {
+            return (session, "error: policy threshold must be within 0..1")
+        }
+        session.policy_threshold = .Some(value)
+        return (session, "policy threshold set to ${std.text.show(value)} (zero requests)")
+    }
+    if command == ":execute" {
+        return playground_execute(move session)
+    }
+    if command == ":export" {
+        if argument == "contract" {
+            let text = playground_contract_text(session)
+            std.sys.Fs.make_dir_all(PLAYGROUND_EXPORT_DIR) catch {
+                std.sys.IoError { .. } => return (session, "error: cannot create ${PLAYGROUND_EXPORT_DIR}"),
+            }
+            std.sys.Fs.write_atomic("${PLAYGROUND_EXPORT_DIR}/contract.toml", std.bytes.of_str(text)) catch {
+                std.sys.IoError { .. } => return (session, "error: cannot write contract"),
+            }
+            return (session, "contract written (nonsecret decision spec only): ${PLAYGROUND_EXPORT_DIR}/contract.toml")
+        }
+        if argument == "evidence" {
+            match playground_export_evidence(session) {
+                .Ok(message) => return (session, message),
+                .Err(message) => return (session, "error: ${message}"),
+            }
+        }
+        return (session, "usage: :export contract|evidence")
+    }
+    (session, "error: unknown command ${command} (type :help); nothing executed")
+}
+
+
+// Offline runs replay a local JSONL response script: one step per line, either
+// {"status":200,"response":{...}} or {"fail":"timeout"|"cancelled"|"io"}.
+// Script values are synthetic stand-ins, never model output.
+priv fn playground_parse_script(text: str) -> Result<Vec<ScriptedStep>, str> {
+    let steps: Vec<ScriptedStep> = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if steps.len() >= 256 {
+            return .Err("script exceeds 256 steps")
+        }
+        let value: std.json.Value = std.json.decode(line) catch {
+            std.json.Bad { .. } => return .Err("script line is not valid JSON"),
+        }
+        if value_member(value, "fail") is .Str { value: kind } {
+            if kind == "timeout" {
+                steps.push(.Fail(.Timeout { timeout_ms: 30000 }))
+                continue
+            }
+            if kind == "cancelled" {
+                steps.push(.Fail(.Cancelled))
+                continue
+            }
+            if kind == "io" {
+                steps.push(.Fail(.Io))
+                continue
+            }
+            return .Err("unknown script failure ${kind}")
+        }
+        let status = match number_u64("status", value_member(value, "status")) {
+            .Ok(status) => status,
+            .Err(_) => return .Err("script line needs a status"),
+        }
+        let response = value_member(value, "response")
+        if !(response is .Object { .. }) {
+            return .Err("script line needs a response object")
+        }
+        let body = response.encode()
+        steps.push(.Respond { status, body, headers: [] })
+    }
+    if steps.is_empty() {
+        return .Err("script has no steps")
+    }
+    .Ok(steps)
+}
+
+fn run_playground_command(request: CliRequest) -> CliOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    // Playground settings are session commands; only startup flags are
+    // accepted here so no input is silently ignored.
+    if request.question is .Some(_) || request.context_text is .Some(_) || request.image_path is .Some(_) || !request.choices.is_empty() || request.dir_path is .Some(_) || request.case_name is .Some(_) || request.use_stdin {
+        return cli_error(2, "playground settings are set inside the session (:help); only --provider/--input/--profile/--model are accepted")
+    }
+    let provider_name = match request.provider {
+        .Some(value) => value,
+        .None => return cli_error(2, "missing provider (playground requires --provider script|typesafe)"),
+    }
+    let live = provider_name == "typesafe"
+    let provider_label = if live { "typesafe (live; transport gate closed in 0.3.0)" } else { "script (local synthetic responses; not model output)" }
+    if !live && provider_name != "script" {
+        return cli_error(2, "unknown provider: ${provider_name}")
+    }
+    let client = if live {
+        match request.profile_name {
+            .Some(profile_name) => {
+                match JevClient.from_profile(profile_name, request.model) {
+                    .Ok(client) => client,
+                    .Err(_) => return cli_error(2, "profile ${profile_name} cannot be loaded"),
+                }
+            },
+            .None => JevClient.with_transport(.Typesafe(TypesafeTransport { security_gate_passed: false })),
+        }
+    } else {
+        let script_path = match request.input_path {
+            .Some(value) => value,
+            .None => return cli_error(2, "--provider script requires --input FILE (a JSONL response script)"),
+        }
+        let bytes = std.sys.Fs.read_regular_bounded(script_path, CLI_MAX_INPUT_BYTES) catch {
+            std.sys.IoError { .. } => return cli_error(1, "could not read script"),
+        }
+        let text = bytes.to_str() catch {
+            std.Malformed { .. } => return cli_error(2, "script is not valid UTF-8"),
+        }
+        let steps = match playground_parse_script("${text}") {
+            .Ok(steps) => steps,
+            .Err(message) => return cli_error(2, message),
+        }
+        JevClient.with_transport(.Scripted(ScriptedTransport.new(steps)))
+    }
+    let mut_session = PlaygroundSession {
+        client,
+        provider_label,
+        live,
+        kind: "noul",
+        model: request.model.clone(),
+        question: "",
+        context: "",
+        choices: [],
+        image_path: "",
+        policy_threshold: .None,
+        upload_confirmed: false,
+        cancel_requested: false,
+        calls: 0,
+        last_status: "",
+        last_reason: "",
+    }
+    let mut_reader = std.io.StdinLineReader.new(.{})
+    let outputs: Vec<str> = []
+    outputs.push("bloodjev playground: type :help for commands; nothing executes until :execute")
+    let done = false
+    let session = mut_session
+    while !done {
+        let line = mut_reader.next_line() catch {
+            std.sys.IoError { .. } => break,
+            std.io.TooLong { .. } => break,
+            std.Malformed { .. } => break,
+        }
+        let text = match line {
+            .Some(text) => text,
+            .None => break,
+        }
+        let (next, output) = playground_step(move session, "${text}")
+        session = next
+        let quit = output == "bye"
+        if !output.is_empty() {
+            outputs.push(output)
+        }
+        if quit {
+            break
+        }
+    }
+    let content = ""
+    let joined = content
+    for output in outputs {
+        joined = "${joined}${output}\n"
+    }
+    CliOutput { exit_code: 0, stdout: joined, stderr: "" }
+}
+
+
+priv fn playground_test_session(move steps: Vec<ScriptedStep>, live: bool) -> PlaygroundSession {
+    PlaygroundSession {
+        client: JevClient.with_transport(.Scripted(ScriptedTransport.new(steps))),
+        provider_label: if live { "typesafe (live; transport gate closed in 0.3.0)" } else { "script (local synthetic responses; not model output)" },
+        live,
+        kind: "noul",
+        model: .None,
+        question: "",
+        context: "",
+        choices: [],
+        image_path: "",
+        policy_threshold: .None,
+        upload_confirmed: false,
+        cancel_requested: false,
+        calls: 0,
+        last_status: "",
+        last_reason: "",
+    }
+}
+
+priv fn playground_test_png() -> Vec<u8> {
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAD0lEQVR4nGNowAEYhpYEAILzYAGc7g8kAAAAAElFTkSuQmCC"), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => [],
+    }
+    decoded
+}
+
+test "playground exercises each kind with explicit execution and budget display" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let png = playground_test_png()
+        std.sys.Fs.make_dir_all("artifacts/playground-test") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        std.sys.Fs.write_atomic("artifacts/playground-test/image.png", png.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Respond { status: 200, body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", headers: [] })
+        steps.push(.Respond { status: 200, body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.875,\"probabilities\":{\"billing\":0.875,\"engineering\":0.0625,\"general\":0.03125,\"operations\":0.03125}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", headers: [] })
+        steps.push(.Respond { status: 200, body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"score\",\"score\":0.3,\"confidence\":0.7,\"legend\":{\"0\":\"minor\",\"1\":\"major\"},\"probabilities\":{\"0\":0.7,\"1\":0.3}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", headers: [] })
+        steps.push(.Respond { status: 200, body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"box\",\"box\":{\"top\":0.2,\"bottom\":0.66,\"left\":0.19,\"right\":0.68},\"confidence\":0.8}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", headers: [] })
+        let session = playground_test_session(steps, false)
+
+        // Edits never execute: no provider call happens until :execute.
+        let (session, out) = playground_step(move session, ":question Is this billing?")
+        assert out.contains("zero requests")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("result: value noul=0.95")
+        assert out.contains("policy disposition: ungated (informational)")
+        assert out.contains("request count: 1 (this call); session calls: 1")
+        assert out.contains("provenance: script (local synthetic responses; not model output)")
+
+        let (session, out) = playground_step(move session, ":kind choice")
+        let (session, out) = playground_step(move session, ":choices billing,engineering,general,operations")
+        assert out.contains("zero requests")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("value choice=billing")
+        assert out.contains("session calls: 2")
+
+        let (session, out) = playground_step(move session, ":kind score")
+        let (session, out) = playground_step(move session, ":policy 0.9")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("policy disposition: rejected")
+        assert out.contains("confidence_below_minimum")
+        assert out.contains("session calls: 3")
+
+        let (session, out) = playground_step(move session, ":policy none")
+        let (session, out) = playground_step(move session, ":kind box")
+        let (session, out) = playground_step(move session, ":image artifacts/playground-test/image.png")
+        assert out.contains("zero requests")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("value box=(0.2")
+        assert out.contains("session calls: 4")
+    }
+}
+
+test "playground cancellation and failed calls retain inputs and never auto-execute" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Fail(.Timeout { timeout_ms: 5000 }))
+        let session = playground_test_session(steps, false)
+        let (session, _) = playground_step(move session, ":question keep me")
+        let (session, armed) = playground_step(move session, ":cancel")
+        assert armed.contains("cancel armed")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("cancelled before send: zero requests")
+        let (session, shown) = playground_step(move session, ":show")
+        assert shown.contains("keep me")
+
+        // A failed call reports a typed error and keeps the inputs.
+        let (session, failed) = playground_step(move session, ":execute")
+        assert failed.contains("error: transport.timeout (inputs retained)")
+        assert failed.contains("session calls: 1")
+        let (session, shown) = playground_step(move session, ":show")
+        assert shown.contains("keep me")
+        if session.client.transport is .Scripted(scripted) {
+            assert scripted.calls == 1
+        } else {
+            assert false
+        }
+    }
+}
+
+test "playground validates inputs before the network and gates image uploads" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let png = playground_test_png()
+        std.sys.Fs.make_dir_all("artifacts/playground-test") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        std.sys.Fs.write_atomic("artifacts/playground-test/image.png", png.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let session = playground_test_session([], true)
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("question is required")
+        assert out.contains("zero requests")
+        let (session, out) = playground_step(move session, ":kind box")
+        let (session, out) = playground_step(move session, ":question Find it")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("box requires an image")
+        let (session, out) = playground_step(move session, ":image artifacts/playground-test/image.png")
+        assert out.contains("would be uploaded")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("consent required")
+        assert out.contains("zero requests")
+        if session.client.transport is .Scripted(scripted) {
+            assert scripted.calls == 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "playground exports are explicit and sanitized" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all(PLAYGROUND_EXPORT_DIR) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let empty = std.bytes.Bytes.new()
+        std.sys.Fs.write_atomic("${PLAYGROUND_EXPORT_DIR}/contract.toml", empty.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        std.sys.Fs.write_atomic("${PLAYGROUND_EXPORT_DIR}/evidence.jsonl", empty.view_of()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let steps: Vec<ScriptedStep> = []
+        steps.push(.Respond { status: 200, body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}", headers: [] })
+        let session = playground_test_session(steps, false)
+        let canary = "playground-canary-5f2a"
+        let (session, _) = playground_step(move session, ":question Does ${canary} matter?")
+        let (session, out) = playground_step(move session, ":execute")
+        assert out.contains("policy disposition")
+
+        // Nothing is exported without the explicit command.
+        let early = std.sys.Fs.read_regular_bounded("${PLAYGROUND_EXPORT_DIR}/contract.toml", 4096) catch {
+            std.sys.IoError { .. } => std.bytes.Bytes.new(),
+        }
+        assert early.len() == 0
+
+        let (session, out) = playground_step(move session, ":export contract")
+        assert out.contains("contract written")
+        let contract = std.sys.Fs.read_text("${PLAYGROUND_EXPORT_DIR}/contract.toml") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert contract.contains("[decision.playground]")
+        assert contract.contains("type = 'noul'")
+        assert !contract.contains("authorization")
+        assert !contract.contains("Bearer")
+
+        let (session, out) = playground_step(move session, ":export evidence")
+        assert out.contains("metadata only")
+        assert out.contains("no auth headers")
+        let evidence = std.sys.Fs.read_text("${PLAYGROUND_EXPORT_DIR}/evidence.jsonl") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        // Sanitized evidence: identities and codes only, never the question
+        // text, judgment values or headers.
+        assert !evidence.contains(canary)
+        assert !evidence.contains("0.95")
+        assert !evidence.contains("authorization")
+        assert evidence.contains("\"kind\":\"record\"")
+    }
+}

@@ -171,7 +171,7 @@ fn live_unavailable(failure: TransportFailure) -> CliOutput {
 // classification. The transport is security-gated in 0.2.0, so the first send
 // fails closed with zero network calls and no credential read. This is the
 // exact path the security gate must unlock before live support can be claimed.
-fn typesafe_decide_flow(wire_request: SystemOneRequest, query_model: Option<str>) -> CliOutput {
+fn typesafe_decide_flow(wire_request: SystemOneRequest, query_model: Option<str>) -> CliOutput needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let discovery = match typesafe_models_request() {
         .Ok(request) => request,
         .Err(failure) => return live_unavailable(failure),

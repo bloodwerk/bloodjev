@@ -4,14 +4,23 @@ on:
   push:
   pull_request:
 
+# Job permissions are read-only: this workflow never receives API keys,
+# never writes to the repository and never uploads artifacts. No production
+# credential exists in PR jobs, forks or artifacts by construction.
+permissions:
+  contents: read
+
 jobs:
+  # Unit, conformance, integration and regression layers: the full
+  # deterministic suite on the pinned toolchain, twice (VM and native).
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # Blood 0.0.28 is pinned in package.blood and package.lock. Install the
-      # pinned toolchain; CI needs no API keys and makes no network calls beyond
+      # Blood 0.0.28 is pinned in package.blood, package.lock and
+      # workspace.blood. Install the pinned toolchain with a checksum-verified
+      # download; CI needs no API keys and makes no network calls beyond
       # toolchain installation and dependency fetch.
       - name: Install pinned Blood toolchain
         run: |
@@ -38,7 +47,7 @@ jobs:
         run: blood lint
 
       - name: Build
-        run: blood build -o target/bloodjev
+        run: blood build bloodjev.main -o target/bloodjev
 
       - name: Showcase smoke (offline, no credentials)
         run: |
@@ -46,6 +55,107 @@ jobs:
           ./target/bloodjev demo bloodvision --case red-component --provider fixture
           ./target/bloodjev provider-info
 
-# Policy: CI never receives API keys. A live smoke job would be manual,
-# isolated and explicitly approved (docs/security-model.md); none is configured
-# while the BJ-017 gate is closed.
+  # Integration: a minimal external consumer package (outside the checkout)
+  # consumes the facade through a workspace path dependency and executes an
+  # offline decision from an unrelated working directory.
+  consumer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: |
+          sh -c 'set -eu
+          ver=0.0.28
+          base=https://github.com/anomalyco/blood/releases/download/v$ver
+          curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  blood-$ver-linux-x86_64.tar.gz$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"'
+      - name: Build external consumer and run an offline decision
+        run: |
+          sh -c 'set -eu
+          ws="$GITHUB_WORKSPACE/.."
+          repo="$(basename "$GITHUB_WORKSPACE")"
+          mkdir -p "$ws/consumer"
+          cat > "$ws/workspace.blood" <<EOF
+          Workspace {
+              members: ["$repo", "$repo/vendor/tls", "$repo/vendor/tls.awslc", "consumer"]
+              toolchain: "0.0.28"
+          }
+          EOF
+          cat > "$ws/consumer/package.blood" <<EOF
+          Package {
+              name: "consumer"
+              version: "0.1.0"
+              entry: "consumer.main"
+              deps: [
+                  Dep { name: "bloodjev", source: .Path { path: "../$repo" }, caps: [.Fs, .Random], allow_ffi: true }
+              ]
+          }
+          EOF
+          cat > "$ws/consumer/main.blood" <<EOF
+          namespace consumer
+          pub fn main() -> u8 needs { std.sys.Host } {
+              let steps: Vec<bloodjev.ScriptedStep> = []
+              steps.push(bloodjev.ScriptedStep.Respond {
+                  status: 200,
+                  body: "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}",
+                  headers: [],
+              })
+              let client = bloodjev.JevClient.with_transport(bloodjev.Transport.Scripted(bloodjev.ScriptedTransport.new(steps)))
+              match bloodjev.JevClient.noul(mut client, "Is this a billing issue?", "My invoice is wrong.", .None, .None) {
+                  .Ok(.Ungated(judgment)) => {
+                      std.sys.Stdio.eprintln("offline decision ok: \${bloodjev.judgment_line("value", judgment)}")
+                      0
+                  },
+                  _ => 1,
+              }
+          }
+          EOF
+          cd "$ws/consumer"
+          blood pkg lock
+          blood check
+          blood build consumer.main -o "$RUNNER_TEMP/consumer"
+          cd /tmp
+          "$RUNNER_TEMP/consumer"'
+
+  # Security and adversarial suites, isolated from the default lane: the TLS
+  # matrix runs against local test servers only, canary/redaction checks, and
+  # permission, preflight and cancellation coverage. No credential exists in
+  # this job.
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: |
+          sh -c 'set -eu
+          ver=0.0.28
+          base=https://github.com/anomalyco/blood/releases/download/v$ver
+          curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  blood-$ver-linux-x86_64.tar.gz$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"'
+      - name: Security, TLS and adversarial suites (local, credential-free)
+        run: |
+          blood test --show-output \
+            -k matrix -k canary -k secret -k permission -k preflight -k cancel -k redact -k symlink -k escape
+
+  # Release hygiene: secret scan and release-artifact content inspection.
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secret scan
+        run: ./scripts/secret-scan.sh
+      - name: Inspect release artifact contents
+        run: ./scripts/inspect-dist.sh
+
+# Policy: CI never receives API keys and no live job exists. A live smoke
+# job would be manual, protected, explicitly approved and bounded
+# (docs/security-model.md); none is configured while the BJ-017 gate is
+# closed. Live APIs are never an ordinary test dependency.

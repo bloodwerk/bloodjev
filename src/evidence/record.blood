@@ -18,6 +18,7 @@ pub fn evaluation_error_code(error: EvaluationError) -> str {
         .Transport(.InvalidEndpoint { .. }) => "transport.invalid_endpoint",
         .Transport(.BodyTooLarge { .. }) => "transport.body_too_large",
         .Transport(.ScriptExhausted) => "transport.script_exhausted",
+        .Transport(.CredentialUnavailable) => "credential.unavailable",
         .Transport(.TlsRejected { .. }) => "transport.tls_rejected",
         .Transport(.Cancelled) => "transport.cancelled",
         .Transport(.MalformedResponse { .. }) => "transport.malformed_response",

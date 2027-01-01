@@ -1,6 +1,6 @@
 namespace bloodjev
 
-fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     match request.action {
         .ProviderInfo => {
             let json = json_provider_info()
@@ -45,6 +45,7 @@ fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.
             legacy.path = request.item_name.clone()
             run_demo_command(legacy)
         },
+        .Playground => run_playground_command(request),
         .Help => CliOutput { exit_code: 0, stdout: cli_help_text(), stderr: "" },
         .Init => run_init_command(request),
         .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout => run_auth_command(request),
@@ -59,7 +60,7 @@ fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.
     }
 }
 
-priv fn run_cli(args: [str], input: str) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn run_cli(args: [str], input: str) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Ok(request) = parse_cli(args) else {
         return cli_error(2, CLI_USAGE)
     }
@@ -67,7 +68,7 @@ priv fn run_cli(args: [str], input: str) -> CliOutput needs { std.sys.Env, std.s
     run_request(request, inputs)
 }
 
-pub fn run_cli_inputs(args: [str], inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn run_cli_inputs(args: [str], inputs: CliInputs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Ok(request) = parse_cli(args) else {
         return cli_error(2, CLI_USAGE)
     }

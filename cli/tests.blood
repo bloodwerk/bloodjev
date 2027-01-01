@@ -1,6 +1,6 @@
 namespace bloodjev
-test "CLI validates and compiles offline as JSON" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI validates and compiles offline as JSON" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
     let contract = "[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\n"
     let validated = run_cli(["validate", "-"], contract)
     assert validated.exit_code == 0
@@ -13,8 +13,8 @@ test "CLI validates and compiles offline as JSON" {
 }
     }
 
-test "CLI sends malformed contracts and argument errors to stderr" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI sends malformed contracts and argument errors to stderr" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
     let malformed = run_cli(["validate", "-"], "[decision.answer\ntype = 'noul'\n")
     assert malformed.exit_code == 2
     assert malformed.stdout.is_empty()
@@ -27,8 +27,8 @@ test "CLI sends malformed contracts and argument errors to stderr" {
     }
 }
 
-test "CLI provider info exposes only local fake capabilities" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI provider info exposes only local fake capabilities" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
     let output = run_cli(["provider-info"], "")
     assert output.exit_code == 0
     assert output.stdout.contains("\"provider\":\"fake\"")
@@ -37,8 +37,8 @@ test "CLI provider info exposes only local fake capabilities" {
     }
 }
 
-test "CLI fake decision rejection omits its actionable value" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI fake decision rejection omits its actionable value" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
     let contract = "[pyjev]\nschema = 2\n\n[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\npolicy = 'minimum'\n\n[policy.minimum]\ntype = 'probability'\nat_least = 0.6\n"
     let output = run_cli(["decide", "-", "--provider", "fake", "--decision", "answer"], contract)
     assert output.exit_code == 3
@@ -49,14 +49,14 @@ test "CLI fake decision rejection omits its actionable value" {
     }
 }
 
-test "CLI preserves a decision path with spaces and Unicode" {
+test "CLI preserves a decision path with spaces and Unicode" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let args = ["compile", "contracts/üser choice.toml"]
     let path = cli_input_path(args)
     assert path == .Some("contracts/üser choice.toml")
 }
 
-test "CLI decide with fixture provider emits provenance-labeled JSON" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI decide with fixture provider emits provenance-labeled JSON" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let contract = "[pyjev]\nschema = 2\n\n[decision.billing]\ntype = 'noul'\nquestion = 'Is this message about billing?'\nmodel = 'jev-latest'\n"
         let inputs = CliInputs {
             primary: contract,
@@ -73,8 +73,8 @@ test "CLI decide with fixture provider emits provenance-labeled JSON" {
     }
 }
 
-test "CLI decide separates fixture misses from blocked live provider" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI decide separates fixture misses from blocked live provider" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let contract = "[pyjev]\nschema = 2\n\n[decision.billing]\ntype = 'noul'\nquestion = 'Is this message about billing?'\nmodel = 'jev-latest'\n"
         let inputs = CliInputs {
             primary: contract.clone(),
@@ -93,8 +93,8 @@ test "CLI decide separates fixture misses from blocked live provider" {
     }
 }
 
-test "CLI decide --record persists explicit opt-in evidence only" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI decide --record persists explicit opt-in evidence only" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let dir = "artifacts/cli-record"
         std.sys.Fs.make_dir_all(dir) catch {
             std.sys.IoError { .. } => {
@@ -187,8 +187,8 @@ test "CLI decide --record persists explicit opt-in evidence only" {
     }
 }
 
-test "CLI replay verifies contract identity and replays offline" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI replay verifies contract identity and replays offline" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let contract = "[decision.answer]\ntype = 'noul'\nquestion = 'Answer'\n"
         let .Ok(compiled) = compile_contract(contract) else {
             assert false
@@ -237,8 +237,8 @@ test "CLI replay verifies contract identity and replays offline" {
     }
 }
 
-test "CLI demo dispatch reports unknown demos and unsupported providers" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI demo dispatch reports unknown demos and unsupported providers" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let inputs = CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None }
         let unknown = run_cli_inputs(["demo", "not-a-demo", "--case", "safe-read", "--provider", "fixture"], inputs)
         assert unknown.exit_code == 2
@@ -249,7 +249,7 @@ test "CLI demo dispatch reports unknown demos and unsupported providers" {
     }
 }
 
-test "CLI refuses ambiguous stdin for contract and state" {
+test "CLI refuses ambiguous stdin for contract and state" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let request = CliRequest {
             action: .Decide,
@@ -284,8 +284,8 @@ test "CLI refuses ambiguous stdin for contract and state" {
     }
 }
 
-test "provider-info distinguishes protocol fixture and blocked live support" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "provider-info distinguishes protocol fixture and blocked live support" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let output = run_cli(["provider-info"], "")
         assert output.exit_code == 0
         assert output.stdout.contains("\"name\":\"fixture\"")
@@ -302,8 +302,8 @@ fn cli_json_object(output: CliOutput) -> bool {
     value is .Object { .. }
 }
 
-test "CLI help documents flags, precedence, costs, limits and examples" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI help documents flags, precedence, costs, limits and examples" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let help = run_cli(["help"], "")
         assert help.exit_code == 0
         assert help.stderr.is_empty()
@@ -323,8 +323,8 @@ test "CLI help documents flags, precedence, costs, limits and examples" {
     }
 }
 
-test "CLI ask renders one JSON object with ungated provenance" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI ask renders one JSON object with ungated provenance" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let asked = run_cli(["ask", "--question", "Is this billing?", "--context", "My invoice is wrong."], "")
         assert asked.exit_code == 0
         assert asked.stderr.is_empty()
@@ -346,8 +346,8 @@ test "CLI ask renders one JSON object with ungated provenance" {
     }
 }
 
-test "CLI quick commands refuse collisions, duplicates and ambiguous choices" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI quick commands refuse collisions, duplicates and ambiguous choices" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let collision = run_cli(["ask", "--question", "Q", "--context", "a", "--input", "f.txt"], "")
         assert collision.exit_code == 2
         assert collision.stdout.is_empty()
@@ -379,8 +379,8 @@ test "CLI quick commands refuse collisions, duplicates and ambiguous choices" {
     }
 }
 
-test "CLI quick commands reject oversized inputs and unknown providers" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI quick commands reject oversized inputs and unknown providers" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let long_question = ""
         for _ in 0..4097 {
             long_question.push("q")
@@ -398,8 +398,8 @@ test "CLI quick commands reject oversized inputs and unknown providers" {
     }
 }
 
-test "CLI live selection fails closed before any claim" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI live selection fails closed before any claim" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let gated = run_cli(["ask", "--question", "Q", "--context", "c", "--provider", "typesafe"], "")
         assert gated.exit_code == 2
         assert gated.stdout.is_empty()
@@ -417,8 +417,8 @@ test "CLI live selection fails closed before any claim" {
     }
 }
 
-test "CLI models list is deterministic fake catalog JSON" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI models list is deterministic fake catalog JSON" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let catalog = run_cli(["models", "list"], "")
         assert catalog.exit_code == 0
         assert catalog.stderr.is_empty()
@@ -428,8 +428,8 @@ test "CLI models list is deterministic fake catalog JSON" {
     }
 }
 
-test "CLI init writes nonsecret starters and refuses overwrite" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI init writes nonsecret starters and refuses overwrite" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("bloodjev-init") catch {
             _ => {
                 assert false
@@ -461,8 +461,8 @@ test "CLI init writes nonsecret starters and refuses overwrite" {
     }
 }
 
-test "CLI auth reports the gate before reading keys and keeps status local" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI auth reports the gate before reading keys and keeps status local" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let login = run_cli(["auth", "login", "--stdin"], "unused-stdin-value")
         assert login.exit_code == 2
         assert login.stdout.is_empty()
@@ -483,8 +483,8 @@ test "CLI auth reports the gate before reading keys and keeps status local" {
     }
 }
 
-test "CLI config and profile commands stay local and typed" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI config and profile commands stay local and typed" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("bloodjev-cli-config") catch {
             _ => {
                 assert false
@@ -528,8 +528,8 @@ test "CLI config and profile commands stay local and typed" {
     }
 }
 
-test "CLI doctor reports local checks and blocks live without a claim" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI doctor reports local checks and blocks live without a claim" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("bloodjev-doctor") catch {
             _ => {
                 assert false
@@ -555,8 +555,8 @@ test "CLI doctor reports local checks and blocks live without a claim" {
     }
 }
 
-test "CLI quick exit codes cover success, io failure, usage and policy rejection" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI quick exit codes cover success, io failure, usage and policy rejection" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let accepted = run_cli(["ask", "--question", "Q", "--context", "c"], "")
         assert accepted.exit_code == 0
 
@@ -577,8 +577,8 @@ test "CLI quick exit codes cover success, io failure, usage and policy rejection
     }
 }
 
-test "CLI demo list and demo run stay compatible with legacy dispatch" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+test "CLI demo list and demo run stay compatible with legacy dispatch" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
         let listed = run_cli(["demo", "list"], "")
         assert listed.exit_code == 0
         assert cli_json_object(listed)
@@ -596,5 +596,92 @@ test "CLI demo list and demo run stay compatible with legacy dispatch" {
         let unknown = run_cli(["demo", "run", "missing", "--case", "x", "--provider", "fixture"], "")
         assert unknown.exit_code == 2
         assert unknown.stderr.contains("unknown demo")
+    }
+}
+
+
+test "CLI rejects malformed UTF-8 input files with a typed error" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-utf8") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let path = "${std.r#test.TempDir.path(temp)}/bad.bin"
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str("dmFsaWQgcHJlZml4APt9"), std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => {
+                std.r#test.TempDir.close_quiet(temp)
+                assert false
+                return
+            },
+        }
+        std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.r#test.TempDir.close_quiet(temp)
+                assert false
+                return
+            },
+        }
+        // The real input layer is exercised end to end: parse -> read_inputs
+        // reads the file and fails typed before any request work.
+        let .Ok(request) = parse_cli(["ask", "--question", "Q", "--input", path]) else {
+            std.r#test.TempDir.close_quiet(temp)
+            assert false
+            return
+        }
+        match read_inputs(move request) {
+            .Err(output) => {
+                assert output.exit_code == 2
+                assert output.stdout.is_empty()
+                assert output.stderr.contains("UTF-8")
+            },
+            .Ok(_) => assert false,
+        }
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI auth supports repeated login and logout cycles without leaking state" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-auth-cycle") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.path(temp))
+        let cycle: u64 = 0
+        while cycle < 3 {
+            let login = run_cli(["auth", "login", "--stdin"], "sk-canary-never-echoed")
+            assert login.exit_code == 2
+            assert login.stdout.is_empty()
+            assert login.stderr.contains("blocked before reading the key")
+            assert !login.stderr.contains("sk-canary-never-echoed")
+            let status = run_cli(["auth", "status"], "")
+            assert status.exit_code == 0
+            assert !status.stdout.contains("sk-canary-never-echoed")
+            let logout = run_cli(["auth", "logout"], "")
+            assert logout.exit_code == 0
+            assert logout.stdout.contains("environment overrides remain")
+            let logout_again = run_cli(["auth", "logout"], "")
+            assert logout_again.exit_code == 0
+            cycle += 1
+        }
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI refuses empty input values before any work" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let empty_question = run_cli(["ask", "--question", "", "--context", "c"], "")
+        assert empty_question.exit_code == 2
+        assert empty_question.stdout.is_empty()
+        let empty_context = run_cli(["ask", "--question", "Q", "--context", ""], "")
+        assert empty_context.exit_code == 2
+        let empty_input = run_cli(["ask", "--question", "Q", "--input", ""], "")
+        assert empty_input.exit_code == 2
+        let empty_choice = run_cli(["classify", "--question", "Q", "--choices", ""], "")
+        assert empty_choice.exit_code == 2
     }
 }

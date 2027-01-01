@@ -1,7 +1,8 @@
 Package {
-    name: "bloodjev"
-    version: "0.1.0"
     entry: "bloodjev.main"
+    name: "bloodjev"
+    version: "0.2.0"
+
     deps: [
         Dep { name: "toml", source: .Blood }
         Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }

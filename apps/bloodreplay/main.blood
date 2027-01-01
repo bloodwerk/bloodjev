@@ -310,7 +310,7 @@ pub fn run_bloodreplay_custom(move source: DemoSource, move app: AppOptions) -> 
     .Ok("BloodReplay: reproducible AI decisions\ncase: custom\n${demo_provenance(label, "custom", "local records")}\nrecords replayed offline with contract identity verified\n${replayed}\nreevaluation: separate explicit operation (not run)\nzero transport calls\n${demo_footer()}")
 }
 
-test "bloodreplay replays accepted and rejected records with threshold equality" {
+test "bloodreplay replays accepted and rejected records with threshold equality" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodreplay"
         let .Ok(accepted) = run_bloodreplay("accepted-replay", root) else {
@@ -333,7 +333,7 @@ test "bloodreplay replays accepted and rejected records with threshold equality"
     }
 }
 
-test "bloodreplay stricter threshold changes outcome on authorized evidence" {
+test "bloodreplay stricter threshold changes outcome on authorized evidence" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodreplay"
         let .Ok(report) = run_bloodreplay("stricter-threshold", root) else {
@@ -349,7 +349,7 @@ test "bloodreplay stricter threshold changes outcome on authorized evidence" {
     }
 }
 
-test "bloodreplay rejects corrupted unknown and mismatched records" {
+test "bloodreplay rejects corrupted unknown and mismatched records" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodreplay"
         let .Ok(corrupted) = run_bloodreplay("corrupted-record", root) else {
@@ -372,7 +372,7 @@ test "bloodreplay rejects corrupted unknown and mismatched records" {
     }
 }
 
-test "bloodreplay ordinary records hold no raw rejected values and output is stable" {
+test "bloodreplay ordinary records hold no raw rejected values and output is stable" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodreplay"
         let .Ok(first) = run_bloodreplay("accepted-replay", root) else {
@@ -394,7 +394,7 @@ test "bloodreplay ordinary records hold no raw rejected values and output is sta
 }
 
 
-test "bloodreplay custom real input replays local evidence offline" {
+test "bloodreplay custom real input replays local evidence offline" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let fingerprint = match bloodreplay_fingerprint() {
             .Ok(value) => value,
@@ -436,7 +436,7 @@ test "bloodreplay custom real input replays local evidence offline" {
     }
 }
 
-test "bloodreplay custom real input rejects corrupt evidence and stays offline" {
+test "bloodreplay custom real input rejects corrupt evidence and stays offline" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let writer = std.json.Writer.new()
         writer.begin_object()

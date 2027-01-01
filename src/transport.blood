@@ -43,6 +43,7 @@ pub enum TransportFailure {
     ResponseTooLarge { limit: u64 },
     InvalidEndpoint { reason: str },
     BodyTooLarge { limit: u64 },
+    CredentialUnavailable,
     ScriptExhausted,
 }
 
@@ -208,14 +209,35 @@ pub fn scripted_send(move transport: ScriptedTransport, request: TransportReques
 
 // Live adapter boundary. The security gate (BJ-017) is not passed in 0.2.0, so
 // this never opens a socket and never reads credentials.
-pub fn typesafe_send(move transport: TypesafeTransport, request: TransportRequest) -> (TypesafeTransport, TransportOutcome) {
+pub fn typesafe_send(move transport: TypesafeTransport, request: TransportRequest) -> (TypesafeTransport, TransportOutcome) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    // The BJ-017 gate is a release constant. A closed gate fails before any
+    // socket, credential or request work; opening it is a maintainer-approved
+    // release action (docs/activation-plan.md), never a user-controlled bypass.
     if !transport.security_gate_passed {
         return (transport, .Failed(.TlsUnavailable { reason: "live transport is security-gated; see docs/security-model.md" }))
     }
-    (transport, .Failed(.TlsUnavailable { reason: "live transport is not activated in 0.3.0; see docs/transport-backend-adr.md" }))
+    // Credential resolution happens only after the gate, at the send boundary,
+    // from the documented environment override. Never from argv or files, and
+    // never before the gate: a missing credential is a typed zero-call failure.
+    let credential = match std.sys.Env.var("BLOODJEV_API_KEY") {
+        .Some(value) => value,
+        .None => return (transport, .Failed(.CredentialUnavailable)),
+    }
+    let store = tls.TrustStore.system() catch {
+        tls.Error.Io { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Disabled => return (transport, .Failed(.TlsRejected { reason: "system trust store unavailable" })),
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let now = std.sys.Clock.wall()
+    // The verified bounded HTTPS client (docs/transport-backend-adr.md Option
+    // B): single origin, no redirects, no retries, no proxies, bounded framing.
+    let outcome = https_send(request, "https://api.typesafe.ai", credential, roots, cancel, now)
+    (transport, outcome)
 }
 
-pub fn transport_send(move transport: Transport, request: TransportRequest) -> (Transport, TransportOutcome) {
+pub fn transport_send(move transport: Transport, request: TransportRequest) -> (Transport, TransportOutcome) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match move transport {
         .Scripted(scripted) => {
             let (updated, outcome) = scripted_send(move scripted, request)
@@ -372,6 +394,7 @@ test "system one headers gate images and long context" {
 }
 
 test "no calls happen before send and gated live transport never connects" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let steps: Vec<ScriptedStep> = []
     let transport = ScriptedTransport.new(steps)
     assert transport.calls == 0
@@ -393,6 +416,7 @@ test "no calls happen before send and gated live transport never connects" {
     match live {
         .Typesafe(transport) => assert !transport.security_gate_passed,
         .Scripted(_) => assert false,
+    }
     }
 }
 

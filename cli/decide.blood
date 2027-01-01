@@ -1,5 +1,5 @@
 namespace bloodjev
-fn run_decide_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Fs } {
+fn run_decide_command(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let compiled = match compile_contract(inputs.primary) {
         .Err(error) => return contract_cli_error(error),
         .Ok(compiled) => compiled,

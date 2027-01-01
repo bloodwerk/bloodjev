@@ -177,7 +177,7 @@ fn demo_live_model(decision: DecisionContract, model: Option<str>) -> str {
 // Evaluates the first decision of a contract through the live facade without a
 // policy: the judgment is informational and the application's deterministic
 // policy owns the disposition.
-pub fn demo_live_evaluate(move client: JevClient, contract_text: str, state_text: str, model: Option<str>) -> Result<(Evaluation, str), DemoError> {
+pub fn demo_live_evaluate(move client: JevClient, contract_text: str, state_text: str, model: Option<str>) -> Result<(Evaluation, str), DemoError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let .Ok(compiled) = compile_contract(contract_text) else {
         return .Err(.Failed { message: "demo contract does not compile" })
     }
@@ -214,7 +214,7 @@ pub fn demo_live_evaluate(move client: JevClient, contract_text: str, state_text
 }
 
 // Shared evaluation entry: exact-match fixtures offline, or the live facade.
-pub fn demo_evaluate_source(move source: DemoSource, contract_text: str, state_text: str) -> Result<(Evaluation, str), DemoError> needs { std.sys.Fs } {
+pub fn demo_evaluate_source(move source: DemoSource, contract_text: str, state_text: str) -> Result<(Evaluation, str), DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match move source {
         .Fixtures { root } => demo_evaluate(root, contract_text, state_text),
         .Live { client } => demo_live_evaluate(client, contract_text, state_text, .None),
@@ -231,7 +231,7 @@ pub fn demo_source(name: str, provider: str, fixtures_root: Option<str>) -> Resu
     }
 }
 
-fn run_demo_custom(name: str, move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn run_demo_custom(name: str, move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if name == "bloodguard" {
         return run_bloodguard_custom(move source, move app)
     }
@@ -259,7 +259,7 @@ fn run_demo_custom(name: str, move source: DemoSource, move app: AppOptions) -> 
     .Err(.UnknownDemo)
 }
 
-pub fn run_demo(name: str, case_name: str, provider: str, fixtures_root: Option<str>, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_demo(name: str, case_name: str, provider: str, fixtures_root: Option<str>, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let source = demo_source(name, provider, fixtures_root)?
     if case_name == "custom" {
         return run_demo_custom(name, move source, move app)

@@ -4,7 +4,7 @@ namespace bloodjev
 // unique choice set. The distribution is exposed with the selected label and
 // confidence; dispatch over the label is deterministic application code.
 
-priv fn example_choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str) -> Result<str, ClientError> {
+priv fn example_choice(mut client: JevClient, question: str, move choices: Vec<str>, context: str) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match JevClient.choice(mut client, question, choices, context, .None, .None) {
         .Ok(.Ungated(judgment)) => {
             match judgment {
@@ -23,7 +23,7 @@ priv fn example_choice(mut client: JevClient, question: str, move choices: Vec<s
     }
 }
 
-test "example choice classifies over a fixed label set" {
+test "example choice classifies over a fixed label set" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.875,\"probabilities\":{\"billing\":0.875,\"engineering\":0.0625,\"general\":0.03125,\"operations\":0.03125}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })
@@ -41,7 +41,7 @@ test "example choice classifies over a fixed label set" {
     assert text.contains("dispatch is application-owned")
 }
 
-test "example choice refuses empty or duplicate choice sets" {
+test "example choice refuses empty or duplicate choice sets" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let client = JevClient.with_transport(.Scripted(ScriptedTransport.new([])))
     let empty: Vec<str> = []
     match example_choice(mut client, "Q", empty, "C") {

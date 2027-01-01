@@ -1,0 +1,162 @@
+namespace bloodjev
+
+// Budgeted live checks (BJ3-005, approval q-0002). These checks are opt-in
+// only: without BLOODJEV_API_KEY every test here self-skips and makes zero
+// calls. With the key set, each test makes exactly the approved number of
+// provider calls against https://api.typesafe.ai and records redacted
+// evidence (no auth headers, no credentials) to
+// artifacts/live-checks/evidence.jsonl. The product gate constant stays
+// closed; these checks construct the verified transport with the gate
+// explicitly open under the recorded maintainer approval.
+
+const LIVE_CHECK_EVIDENCE_PATH: str = "artifacts/live-checks/evidence.jsonl"
+
+priv fn live_check_client() -> JevClient {
+    JevClient.with_transport(.Typesafe(TypesafeTransport { security_gate_passed: true }))
+}
+
+priv fn live_check_record(status: str, detail: str, request_identity: str) -> Result<(), str> needs { std.sys.Fs } {
+    let kinds: Vec<str> = []
+    let input = RecordInput {
+        contract_fingerprint: "live-check",
+        request_identity: request_identity.clone(),
+        state_identity: .None,
+        provider: "typesafe",
+        model: .None,
+        provenance: "live-check/approved-q-0002",
+        decision: .None,
+        status: status.clone(),
+        reason: match detail.trim().is_empty() {
+            true => .None,
+            false => .Some(detail.clone()),
+        },
+        error_code: .None,
+        judgment_kinds: kinds,
+        judgment_values: [],
+        policy: .None,
+        usage: .None,
+    }
+    // Metadata only: the redaction policy for live evidence. Judgment values
+    // and raw state are never written by the checks.
+    let line = match write_record(input, .MetadataOnly, false, .None, .None, .None) {
+        .Ok(line) => line,
+        .Err(_) => return .Err("cannot encode live evidence"),
+    }
+    std.sys.Fs.make_dir_all("artifacts/live-checks") catch {
+        std.sys.IoError { .. } => return .Err("cannot create live evidence directory"),
+    }
+    match append_record(LIVE_CHECK_EVIDENCE_PATH, line) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("cannot append live evidence"),
+    }
+}
+
+// Phase 1 (approved budget: 2 provider calls): redacted model discovery and
+// one single decision with bounded synthetic input.
+test "live check: redacted discovery and one decision (phase 1, 2 calls)" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    if std.sys.Env.var("BLOODJEV_API_KEY") is .None {
+        // Opt-in only: no credential, no call, no claim.
+        return
+    }
+    let client = live_check_client()
+
+    // Call 1: explicit model discovery (GET /v1/models).
+    let catalog = match JevClient.models(mut client) {
+        .Ok(catalog) => catalog,
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "discovery").is_ok()
+            assert false
+            return
+        },
+    }
+    assert !catalog.models.is_empty()
+    assert live_check_record("accepted", "discovery: ${std.text.show(catalog.models.len())} models (names redacted from evidence)", "discovery").is_ok()
+
+    // Call 2: one single decision with bounded synthetic input.
+    match JevClient.noul(mut client, "Is this a billing issue?", "Synthetic bounded context for the approved live check.", .None, .None) {
+        .Ok(outcome) => {
+            let summary = match outcome {
+                .Ungated(judgment) => judgment_line("value", judgment),
+                .Accepted(judgment) => judgment_line("value", judgment),
+                .Rejected(reason) => policy_rejection_code(reason),
+            }
+            assert live_check_record("accepted", summary, "decision-noul").is_ok()
+        },
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "decision-noul").is_ok()
+            assert false
+        },
+    }
+}
+
+// Phase 2 (separately approved budget: 5 provider calls): each supported
+// primitive and one bundle with bounded synthetic inputs.
+test "live check: supported primitives and one bundle (phase 2, 5 calls)" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    if std.sys.Env.var("BLOODJEV_API_KEY") is .None {
+        return
+    }
+    let client = live_check_client()
+
+    // Call 1: noul primitive.
+    match JevClient.noul(mut client, "Is this a billing issue?", "Synthetic bounded context.", .None, .None) {
+        .Ok(_) => assert live_check_record("accepted", "primitive: noul", "primitive-noul").is_ok(),
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "primitive-noul").is_ok()
+            assert false
+        },
+    }
+
+    // Call 2: choice primitive.
+    let choices: Vec<str> = []
+    choices.push("billing")
+    choices.push("engineering")
+    choices.push("general")
+    match JevClient.choice(mut client, "Which category matches?", choices, "Synthetic bounded context.", .None, .None) {
+        .Ok(_) => assert live_check_record("accepted", "primitive: choice", "primitive-choice").is_ok(),
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "primitive-choice").is_ok()
+            assert false
+        },
+    }
+
+    // Call 3: score primitive (documented two-level legend).
+    let levels: Vec<str> = []
+    levels.push("minor")
+    levels.push("major")
+    match JevClient.score(mut client, "How severe is it?", levels, "Synthetic bounded context.", .None, .None) {
+        .Ok(_) => assert live_check_record("accepted", "primitive: score", "primitive-score").is_ok(),
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "primitive-score").is_ok()
+            assert false
+        },
+    }
+
+    // Call 4: box primitive with a validated 8x8 PNG asset.
+    let asset = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAD0lEQVR4nGNowAEYhpYEAILzYAGc7g8kAAAAAElFTkSuQmCC"), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        },
+    }
+    match JevClient.box(mut client, "Locate the object.", "check", "png", asset.view_of(), "Synthetic bounded context.", .None, .None) {
+        .Ok(_) => assert live_check_record("accepted", "primitive: box", "primitive-box").is_ok(),
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "primitive-box").is_ok()
+            assert false
+        },
+    }
+
+    // Call 5: one bundle decision.
+    let .Ok(compiled) = compile_contract(BLOODSENTINEL_CONTRACT) else {
+        assert false
+        return
+    }
+    let state: std.json.Value = .Str { value: "synthetic bounded bundle context" }
+    match JevClient.evaluate_bundle(mut client, compiled.contract, "sentinel", state, EvalOptions { model: .None, policy: .None }) {
+        .Ok(_) => assert live_check_record("accepted", "bundle: one request", "bundle-sentinel").is_ok(),
+        .Err(error) => {
+            assert live_check_record("error", playground_error_text(error), "bundle-sentinel").is_ok()
+            assert false
+        },
+    }
+}

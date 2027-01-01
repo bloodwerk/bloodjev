@@ -7,7 +7,7 @@ namespace bloodjev
 // disposition; without one the judgment is informational (.Ungated) and the
 // application owns the decision.
 
-priv fn example_noul(mut client: JevClient, question: str, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> {
+priv fn example_noul(mut client: JevClient, question: str, context: str, policy: Option<PolicyContract>) -> Result<str, ClientError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     match JevClient.noul(mut client, question, context, .None, policy) {
         .Ok(.Ungated(judgment)) => {
             match judgment {
@@ -26,7 +26,7 @@ priv fn example_noul(mut client: JevClient, question: str, context: str, policy:
     }
 }
 
-test "example noul runs offline through the scripted transport" {
+test "example noul runs offline through the scripted transport" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.95}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })
@@ -40,7 +40,7 @@ test "example noul runs offline through the scripted transport" {
     assert text.contains("policy passed")
 }
 
-test "example noul rejects below the policy floor and reports typed errors" {
+test "example noul rejects below the policy floor and reports typed errors" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     let body = "{\"model\":\"m\",\"answers\":{\"result\":{\"type\":\"noul\",\"noul\":0.2}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
     let steps: Vec<ScriptedStep> = []
     steps.push(.Respond { status: 200, body, headers: [] })

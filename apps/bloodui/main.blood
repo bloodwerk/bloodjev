@@ -270,11 +270,11 @@ fn bloodui_report(case_name: str, root: str, state_text: str, evaluation: Evalua
     .Ok(report)
 }
 
-priv fn run_bloodui(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodui(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodui_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodui_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodui_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodui", "typed adaptive interfaces with deterministic form state", [
             "travel",
@@ -295,7 +295,7 @@ pub fn run_bloodui_source(case_name: str, move source: DemoSource) -> Result<str
     bloodui_run_state(case_name, move source, state_text)
 }
 
-fn bloodui_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn bloodui_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let outcome = demo_evaluate_source(move source, BLOODUI_CONTRACT, state_text)
     let evaluation = match outcome {
@@ -311,7 +311,7 @@ fn bloodui_run_state(case_name: str, move source: DemoSource, state_text: str) -
 // Real input (BJ3-008): the documented state document with required `request`
 // string and `fields` object. Rendered output is escaped and generated markup
 // is never executed.
-pub fn run_bloodui_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodui_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -333,7 +333,7 @@ pub fn run_bloodui_custom(move source: DemoSource, move app: AppOptions) -> Resu
     bloodui_run_state("custom", move source, state_text)
 }
 
-test "bloodui renders the three typed forms with deterministic state" {
+test "bloodui renders the three typed forms with deterministic state" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let .Ok(travel) = run_bloodui("travel", root) else {
@@ -364,7 +364,7 @@ test "bloodui renders the three typed forms with deterministic state" {
     }
 }
 
-test "bloodui never selects a privileged interface for rejected results" {
+test "bloodui never selects a privileged interface for rejected results" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let .Ok(ambiguous) = run_bloodui("ambiguous", root) else {
@@ -390,7 +390,7 @@ test "bloodui never selects a privileged interface for rejected results" {
     }
 }
 
-test "bloodui validates fields independently and refuses invalid transitions" {
+test "bloodui validates fields independently and refuses invalid transitions" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let .Ok(missing) = run_bloodui("missing-data", root) else {
@@ -410,7 +410,7 @@ test "bloodui validates fields independently and refuses invalid transitions" {
     }
 }
 
-test "bloodui escapes malicious markup in generated html" {
+test "bloodui escapes malicious markup in generated html" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let .Ok(report) = run_bloodui("malicious-markup", root) else {
@@ -424,7 +424,7 @@ test "bloodui escapes malicious markup in generated html" {
 }
 
 
-test "bloodui custom real input renders the typed form deterministically" {
+test "bloodui custom real input renders the typed form deterministically" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let app = AppOptions {
@@ -442,7 +442,7 @@ test "bloodui custom real input renders the typed form deterministically" {
     }
 }
 
-test "bloodui custom real input validates the request document" {
+test "bloodui custom real input validates the request document" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodui"
         let missing = AppOptions { context: .Some("{\"fields\":{}}"), input_text: .None, model: .None }
@@ -453,7 +453,7 @@ test "bloodui custom real input validates the request document" {
     }
 }
 
-test "bloodui custom live path escapes output and never executes markup" {
+test "bloodui custom live path escapes output and never executes markup" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"clear\":{\"type\":\"noul\",\"noul\":0.1},\"intent\":{\"type\":\"choice\",\"choice\":\"leave\",\"confidence\":0.75,\"probabilities\":{\"equipment\":0.125,\"leave\":0.75,\"travel\":0.125,\"unknown\":0.0}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []

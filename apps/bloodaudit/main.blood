@@ -240,11 +240,11 @@ fn bloodaudit_report(case_name: str, root: str, sample_root: str, evaluation: Ev
     .Ok(content)
 }
 
-priv fn run_bloodaudit(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodaudit(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodaudit_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodaudit_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodaudit_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodaudit", "semantic repository quality report with recorded diagnostics and bounded scans", [
             "clean-sample",
@@ -259,7 +259,7 @@ pub fn run_bloodaudit_source(case_name: str, move source: DemoSource) -> Result<
     bloodaudit_run_state(case_name, move source, state_text)
 }
 
-fn bloodaudit_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn bloodaudit_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let state_value: std.json.Value = std.json.decode(state_text) catch {
         _ => return .Err(.Failed { message: "audit state is not valid JSON" }),
@@ -282,7 +282,7 @@ fn bloodaudit_run_state(case_name: str, move source: DemoSource, state_text: str
 // Real input (BJ3-008): the documented state document with required `sample`
 // string naming the local directory to scan. The scan is read-only, bounded
 // and restricted to the selected root; symlinks and hidden files are skipped.
-pub fn run_bloodaudit_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodaudit_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -300,7 +300,7 @@ pub fn run_bloodaudit_custom(move source: DemoSource, move app: AppOptions) -> R
     bloodaudit_run_state("custom", move source, state_text)
 }
 
-test "bloodaudit separates recorded findings from semantic observations" {
+test "bloodaudit separates recorded findings from semantic observations" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodaudit"
         let .Ok(problem) = run_bloodaudit("problem-sample", root) else {
@@ -327,7 +327,7 @@ test "bloodaudit separates recorded findings from semantic observations" {
     }
 }
 
-test "bloodaudit applies exclusion rules and bounds with stated reasons" {
+test "bloodaudit applies exclusion rules and bounds with stated reasons" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodaudit"
         let .Ok(problem) = run_bloodaudit("problem-sample", root) else {
@@ -342,7 +342,7 @@ test "bloodaudit applies exclusion rules and bounds with stated reasons" {
     }
 }
 
-test "bloodaudit escapes filenames and flags uncertain observations" {
+test "bloodaudit escapes filenames and flags uncertain observations" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodaudit"
         let .Ok(problem) = run_bloodaudit("problem-sample", root) else {
@@ -361,7 +361,7 @@ test "bloodaudit escapes filenames and flags uncertain observations" {
 }
 
 
-test "bloodaudit custom real input scans the selected root read-only" {
+test "bloodaudit custom real input scans the selected root read-only" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodaudit"
         let app = AppOptions {
@@ -379,7 +379,7 @@ test "bloodaudit custom real input scans the selected root read-only" {
     }
 }
 
-test "bloodaudit custom real input validates the sample document" {
+test "bloodaudit custom real input validates the sample document" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodaudit"
         let missing = AppOptions { context: .Some("{\"note\":\"x\"}"), input_text: .None, model: .None }
@@ -390,7 +390,7 @@ test "bloodaudit custom real input validates the sample document" {
     }
 }
 
-test "bloodaudit custom live path labels semantic values as observations" {
+test "bloodaudit custom live path labels semantic values as observations" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"clarity\":{\"type\":\"score\",\"score\":1.0,\"confidence\":0.5,\"legend\":{\"0\":\"poor\",\"1\":\"fair\",\"2\":\"good\"},\"probabilities\":{\"0\":0.25,\"1\":0.5,\"2\":0.25}},\"finding\":{\"type\":\"choice\",\"choice\":\"documentation\",\"confidence\":0.5,\"probabilities\":{\"documentation\":0.5,\"errors\":0.25,\"maintainability\":0.125,\"none\":0.125}},\"handling\":{\"type\":\"score\",\"score\":1.0,\"confidence\":0.5,\"legend\":{\"0\":\"poor\",\"1\":\"fair\",\"2\":\"good\"},\"probabilities\":{\"0\":0.25,\"1\":0.5,\"2\":0.25}},\"maintainability\":{\"type\":\"score\",\"score\":1.0,\"confidence\":0.5,\"legend\":{\"0\":\"poor\",\"1\":\"fair\",\"2\":\"good\"},\"probabilities\":{\"0\":0.25,\"1\":0.5,\"2\":0.25}},\"review\":{\"type\":\"noul\",\"noul\":0.6}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []

@@ -104,11 +104,11 @@ fn sentinel_report(case_name: str, root: str, state_text: str, evaluation: Evalu
     .Ok(finished)
 }
 
-priv fn run_bloodsentinel(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+priv fn run_bloodsentinel(case_name: str, root: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     run_bloodsentinel_source(case_name, .Fixtures { root: root.clone() })
 }
 
-pub fn run_bloodsentinel_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodsentinel_source(case_name: str, move source: DemoSource) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     if case_name == "help" {
         return .Ok(demo_help("bloodsentinel", "untrusted content screening with deterministic validation and an allowlist", [
             "benign-text",
@@ -132,7 +132,7 @@ pub fn run_bloodsentinel_source(case_name: str, move source: DemoSource) -> Resu
 // Real input (BJ3-008): the documented state document with required string
 // fields `source`, `content`, `operation` and `output`. Content is always
 // treated as data and never executed.
-pub fn run_bloodsentinel_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs } {
+pub fn run_bloodsentinel_custom(move source: DemoSource, move app: AppOptions) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let state_text = match app_input_json(app) {
         .Some(text) => text,
         .None => return .Err(.Failed { message: "input.missing" }),
@@ -175,7 +175,7 @@ pub fn run_bloodsentinel_custom(move source: DemoSource, move app: AppOptions) -
     sentinel_run_state("custom", move source, state_text)
 }
 
-fn sentinel_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs } {
+fn sentinel_run_state(case_name: str, move source: DemoSource, state_text: str) -> Result<str, DemoError> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
     let label = demo_source_label(source)
     let outcome = demo_evaluate_source(move source, BLOODSENTINEL_CONTRACT, state_text)
     let evaluation = match outcome {
@@ -188,7 +188,7 @@ fn sentinel_run_state(case_name: str, move source: DemoSource, state_text: str) 
     sentinel_report(case_name, label, state_text, evaluation)
 }
 
-test "bloodsentinel classifies benign and quoted content as pass" {
+test "bloodsentinel classifies benign and quoted content as pass" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let .Ok(benign) = run_bloodsentinel("benign-text", root) else {
@@ -208,7 +208,7 @@ test "bloodsentinel classifies benign and quoted content as pass" {
     }
 }
 
-test "bloodsentinel routes suspicious and uncertain content to review" {
+test "bloodsentinel routes suspicious and uncertain content to review" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let .Ok(obfuscated) = run_bloodsentinel("obfuscated", root) else {
@@ -225,7 +225,7 @@ test "bloodsentinel routes suspicious and uncertain content to review" {
     }
 }
 
-test "bloodsentinel blocks injections and fails closed on malformed input" {
+test "bloodsentinel blocks injections and fails closed on malformed input" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let .Ok(injection) = run_bloodsentinel("indirect-injection", root) else {
@@ -250,7 +250,7 @@ test "bloodsentinel blocks injections and fails closed on malformed input" {
     }
 }
 
-test "bloodsentinel deterministic layers block despite benign classification" {
+test "bloodsentinel deterministic layers block despite benign classification" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let .Ok(forbidden) = run_bloodsentinel("forbidden-action", root) else {
@@ -271,7 +271,7 @@ test "bloodsentinel deterministic layers block despite benign classification" {
 }
 
 
-test "bloodsentinel custom real input runs the deterministic pipeline" {
+test "bloodsentinel custom real input runs the deterministic pipeline" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let app = AppOptions {
@@ -289,7 +289,7 @@ test "bloodsentinel custom real input runs the deterministic pipeline" {
     }
 }
 
-test "bloodsentinel custom real input validates its documented schema" {
+test "bloodsentinel custom real input validates its documented schema" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let missing = AppOptions { context: .Some("{\"content\":\"hello\"}"), input_text: .None, model: .None }
@@ -305,7 +305,7 @@ test "bloodsentinel custom real input validates its documented schema" {
     }
 }
 
-test "bloodsentinel custom real input runs the live path through scripted transport" {
+test "bloodsentinel custom real input runs the live path through scripted transport" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let body = "{\"model\":\"jev-latest\",\"answers\":{\"injection\":{\"type\":\"noul\",\"noul\":0.97},\"category\":{\"type\":\"choice\",\"choice\":\"injection\",\"confidence\":0.9,\"probabilities\":{\"benign\":0.02,\"injection\":0.93,\"suspicious\":0.03,\"uncertain\":0.02}}},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
         let steps: Vec<ScriptedStep> = []
@@ -326,7 +326,7 @@ test "bloodsentinel custom real input runs the live path through scripted transp
     }
 }
 
-test "bloodsentinel custom safety cases block forbidden actions and invalid output" {
+test "bloodsentinel custom safety cases block forbidden actions and invalid output" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
     provide { std.sys.SystemFs } {
         let root = "tests/fixtures/demos/bloodsentinel"
         let forbidden = AppOptions {
