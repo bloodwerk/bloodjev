@@ -200,3 +200,32 @@ Compatibility notes for 0.2.0:
 - One assertion inside the 0.1.0 test `contract validation rejects unknown fields, unsupported state, and primitives` was updated: box and bundle contracts are now implemented (BJ-015), so the test asserts a different invalid shape. All other assertions of that test and all 0.1.0 fingerprint fixtures are byte-identical. A second assertion (`state_schema = true`) moved from rejected to accepted when BJ-016 implemented pinned PyJev state semantics; it now asserts `state_schema = 5` is rejected instead.
 - `decide --provider fake` output shapes and exit codes are unchanged.
 - Live TypeSafe remains unavailable (security gate, docs/security-model.md); Liquid parity remains deferred. Upstream PyJev pytest suites remain unrun (pytest unavailable), so PyJev behavioral parity is claimed only against the pinned fixtures and goldens cited above.
+
+
+## 0.3.0 current results (BJ3-001..BJ3-013)
+
+Final verification (`taskledger` checks check-0197..check-0201):
+
+- `blood check`: passed.
+- VM tests: 240 passed, 0 failed. Native tests: 240 passed, 0 failed.
+- `blood lint`: 0 findings outside the vendored upstream trees.
+- Native build: passed; every README quickstart command was executed against
+  the built binary before publication of this document.
+
+0.3.0 compatibility notes:
+
+- All 0.2.0 fingerprint fixtures and golden hashes are unchanged; schema 1/2,
+  Box and Bundle semantics remain pinned to PyJev v0.2.1.
+- Legacy `decide --provider fake`, `replay`, `demo NAME --case CASE` output
+  shapes and exit codes are unchanged (byte-compatible).
+- The live transport is implemented behind the BJ-017 gate and remains
+  gate-blocked; no live behavior is verified or claimed (see
+  [docs/security-model.md](security-model.md)).
+- Registry publication is blocked (no publish command in the pinned
+  toolchain); verified local consumption is documented in
+  [docs/package-installation.md](package-installation.md).
+- Platform support: Linux x86_64/glibc only. macOS, Windows, musl and other
+  architectures are untested. The vendored `tls.awslc` ships pinned prebuilt
+  archives for several targets; only linux-x64 is exercised here.
+- Upstream PyJev pytest suites remain unrun (pytest unavailable); parity is
+  claimed only against the pinned fixtures and goldens cited above.

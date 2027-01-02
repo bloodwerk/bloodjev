@@ -26,41 +26,50 @@ rules every code path must keep.
 - TLS verification is never weakened. There is no "accept any certificate"
   switch, no downgrade to HTTP, and no silent retry.
 
-## BJ-017 live transport gate: NOT PASSED (0.2.0)
+## BJ-017 live transport gate: NOT PASSED (0.3.0)
 
 The brief's hard gate: "unaudited transport is not production-ready merely
 because tests pass. Do not enable live provider by default or advertise
 production support without documented security readiness and explicit authority
 approval."
 
-Evidence gathered 2026-12-30 (`taskledger check-0011`, `blood pkg search`):
+History: in 0.2.0 the live `typesafe` adapter shipped unavailable because the
+candidate TLS stacks declared themselves unaudited (`taskledger check-0011`,
+`blood pkg search`). The hardening task `typesafe-live-security` owned the
+remediation: backend selection under explicit authority approval (q-0001),
+the bounded transport and its full isolated probe matrix, credential handling
+verification, and separately budgeted live checks.
 
-| Package | Declared status |
-|---|---|
-| `tls`, `tls.io` | "TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)" |
-| `http.tls` | "HTTPS for `http` clients (unaudited; not for production)" |
-| `tls.awslc` | early; AWS-LC `tls.Tls` via `ffi` |
-| x509 test-root tooling | no first-party packages match `x509` |
+0.3.0 resolution (recorded in [docs/transport-backend-adr.md](transport-backend-adr.md)
+and [docs/activation-plan.md](activation-plan.md)):
 
-Decision: the live `typesafe` adapter ships **unavailable**. `typesafe_send`
-returns `TransportFailure.TlsUnavailable` with a precise reason and performs
-zero network calls. It never reads credentials. `provider-info` reports the
-live provider as blocked with the same reason. The pure codec, fixture provider
-and all demos ship fully functional offline.
+- The maintainer approved backend Option B (AWS-LC-backed `tls.awslc`) as the
+  verification-only transport (q-0001). Its pure-Blood TLS state machine,
+  pinned prebuilt native crypto (SHA-256-verified archives) and memory-BIO
+  shim passed the isolated section 7 matrix against local test servers
+  (valid chain/hostname/SNI, wrong host, framing bounds, deadlines,
+  cancellation, malformed and oversized responses).
+- The maintainer approved the bounded live checks (q-0002): redacted
+  discovery, one decision, the four primitives, one bundle and one consumer
+  check, in two separately budgeted phases.
+- `typesafe_send` now performs the verified exchange behind the gate
+  constant: credential resolution happens only at the send boundary from
+  `BLOODJEV_API_KEY` (typed `CredentialUnavailable` before any connection
+  otherwise), system trust roots are required, and the origin is fixed to
+  `https://api.typesafe.ai` with no redirects, retries, proxies or
+  decompression.
+- **The gate constant stays closed.** `TypesafeTransport.security_gate_passed`
+  is a release constant, never a user-controlled bypass. The approved checks
+  construct the gate-open transport inside the check harness only. The
+  permanent product activation remains this task's decision: it requires the
+  recorded live smoke evidence (the maintainer-run checks) and the security
+  review. Until then every live path fails closed before any network,
+  credential or request work, and no live result is claimed.
 
-The transport probe required by BJ-017 (controlled local test server, test
-trust roots, chain/hostname/SNI/expiry/redirect/cancellation matrix) is
-deferred with the hardening task below: running it against a stack that
-declares itself unaudited cannot pass the gate, and a foreign-runtime bridge is
-forbidden. The probe becomes the first deliverable of the hardening task once
-an audited TLS stack or an approved authority decision exists.
-
-Tracked remediation: taskledger task `typesafe-live-security` ("Live TypeSafe
-HTTPS adapter security hardening (blocked in 0.2.0)"). It owns: audited TLS
-selection or explicit authority approval, the full probe matrix, credential
-handling verification, a manual isolated live smoke test with valid credentials,
-a known model, bounded request and cost, synthetic state, and no automatic CI
-execution.
+Tracked remediation: taskledger task `typesafe-live-security` continues to own
+the permanent gate decision, the maintainer-run live evidence and any
+production-support claim. The budgeted checks are ready in
+`src/transport/live_checks.blood` and self-skip without a credential.
 
 ## Failure classification
 

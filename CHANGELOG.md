@@ -3,7 +3,56 @@
 All notable changes to BloodJev are documented here. The proposed 0.2.0 notes
 with the remaining-risk register live in
 [docs/release-notes-0.2.0.md](docs/release-notes-0.2.0.md). Nothing is published
-or tagged without authorization.
+or tagged without authorization. The proposed 0.3.0 notes with the remaining-
+risk register live in [docs/release-notes-0.3.0.md](docs/release-notes-0.3.0.md).
+
+## [0.3.0] - proposed
+
+### Added
+
+- Versioned profiles and atomic configuration (BJ3-003): strict schema,
+  deterministic resolution, documented XDG locations and environment
+  precedence ([docs/profiles.md](docs/profiles.md)).
+- Credential abstraction (BJ3-004): redacted `Secret`, in-memory store with
+  rotation/logout, login lifecycle that fails closed before any key read while
+  the transport gate is closed, and repository exclusion rules
+  ([docs/credentials.md](docs/credentials.md)).
+- Verified bounded TLS transport (BJ3-005): pure-Blood TLS state machine with
+  pinned AWS-LC native crypto behind the BJ-017 gate, single-origin
+  no-redirect no-retry HTTPS/1.1 with bounded framing, deadlines and
+  cancellation ([docs/transport-backend-adr.md](docs/transport-backend-adr.md),
+  [docs/activation-plan.md](docs/activation-plan.md)).
+- `JevClient` SDK facade (BJ3-006): profiles, injected transports, explicit
+  model discovery with caching, typed primitives (noul/choice/score/box) and
+  contract/bundle evaluation ([examples/](examples/)).
+- Full CLI command surface (BJ3-007): init/auth/config/profile/doctor/models/
+  ask/classify/score/locate/demo/replay/playground with per-command flag
+  validation, machine JSON output and documented exit codes
+  ([docs/api-cli.md](docs/api-cli.md)).
+- Eight applications with real-input modes, sample inputs and per-app READMEs
+  (BJ3-008), plus six SDK examples.
+- Terminal playground (BJ3-009): explicit `:execute`, upload consent, request
+  budget display and sanitized explicit exports
+  ([docs/playground.md](docs/playground.md)).
+- Evidence hardening (BJ3-010): locked atomic record appends, strict typed
+  corruption handling, size/count bounds and explicit opt-in recording via
+  `decide --record` ([docs/evidence-recording.md](docs/evidence-recording.md)).
+- Deterministic CI with isolated security and consumer lanes, secret scanning
+  and release-artifact inspection (BJ3-012)
+  ([docs/testing-and-ci.md](docs/testing-and-ci.md)).
+
+### Changed
+
+- Manifest version reconciled to the documented line (BJ3-011); the module
+  tree is split into `src/protocol`, `src/contracts`, `src/state`,
+  `src/evidence`, `src/config`, `src/auth`, `src/transport`, `cli/`, `apps/`
+  with legacy golden output byte-identical.
+
+### Blocked
+
+- Registry publication and installation (no publish command exists in the
+  pinned toolchain); live TypeSafe verification (BJ-017 gate closed, approved
+  budgeted checks ready and maintainer-deferred).
 
 ## [0.2.0] - proposed
 

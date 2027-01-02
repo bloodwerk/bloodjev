@@ -6,9 +6,9 @@ from documentation that was not confirmed by running the commands.
 
 ## Version reconciliation (BJ3-011)
 
-The manifest version now matches the documented current version: `0.2.0`
-(`package.blood`, CHANGELOG, release notes). The proposed `0.3.0` version is
-set only at release time and is not present in the manifest before that.
+The manifest version is `0.3.0`, set at release per the brief; the mismatch
+between the old manifest (`0.1.0`) and the documented line was reconciled
+before release and the CHANGELOG and release notes carry the same version.
 
 ## Registry publication: blocked
 

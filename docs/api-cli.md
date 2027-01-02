@@ -25,9 +25,24 @@ modules are the verified in-repo consumers.
 bloodjev validate FILE|-
 bloodjev compile FILE|-
 bloodjev provider-info
-bloodjev decide FILE|- --provider fake|fixture|typesafe --decision NAME [--state FILE] [--model ID] [--fixtures DIR]
+bloodjev decide FILE|- --provider fake|fixture|typesafe --decision NAME [--state FILE] [--model ID] [--fixtures DIR] [--record FILE]
 bloodjev replay RECORD --contract FILE
-bloodjev demo NAME --case CASE --provider fixture [--fixtures DIR]
+bloodjev demo NAME --case CASE --provider fixture|typesafe [--fixtures DIR]
+bloodjev demo run NAME --case CASE --provider fixture|typesafe [--fixtures DIR] [--input FILE | --context JSON] [--model ID]
+bloodjev demo list
+bloodjev models list [--profile NAME]
+bloodjev ask --question TEXT [--context TEXT | --input FILE | --stdin] [--model ID] [--provider fake|typesafe] [--profile NAME]
+bloodjev classify --question TEXT --choices a,b,c | --choice a --choice b [...same input flags]
+bloodjev score --question TEXT [...same input flags]
+bloodjev locate --question TEXT --image FILE [...same input flags]
+bloodjev playground --provider script|typesafe [--input FILE] [--profile NAME] [--model ID]
+bloodjev init [DIR]
+bloodjev auth login [--profile NAME] [--stdin]
+bloodjev auth status|test|logout [--profile NAME]
+bloodjev config show | config path
+bloodjev profile list|create NAME|use NAME|remove NAME
+bloodjev doctor [--live]
+bloodjev help
 ```
 
 - `FILE|-`: `-` reads stdin. Contract and state cannot both read stdin
@@ -42,7 +57,18 @@ bloodjev demo NAME --case CASE --provider fixture [--fixtures DIR]
   gate with exit 2 and a precise reason, zero network calls.
 - `replay`: verifies each record's contract fingerprint against the compiled
   contract, then replays offline. Mismatches exit 2.
-- `demo`: the showcase surface; output is human-oriented deterministic reports.
+- `decide --record FILE`: explicit opt-in evidence recording; one JSONL record
+  per run (judgment values and identities, never raw state or credentials) plus
+  one safe log line on stderr. See [docs/evidence-recording.md](evidence-recording.md).
+- `demo`: the showcase surface; canned `--case CASE` runs are fixture-backed,
+  `--case custom` takes real input as one JSON document via `--input FILE` or
+  `--context JSON` (each app README documents its schema and sample). Output is
+  human-oriented deterministic reports.
+- `models list`: deterministic offline catalog with zero provider calls; live
+  discovery would be one explicit `GET /v1/models` and is gate-blocked.
+- `playground`: terminal session with explicit `:execute` only, upload consent
+  for live images, request budget display and sanitized explicit exports. See
+  [docs/playground.md](playground.md).
 
 ### Exit codes (unchanged from 0.1.0)
 

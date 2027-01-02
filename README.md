@@ -1,149 +1,217 @@
 # BloodJev
 
-BloodJev is a native Blood decision library and CLI. It compiles typed TOML
-decision contracts offline, computes deterministic fingerprints, executes
-deterministically through a fixture provider or a fake provider, applies
-caller-owned policy, and records replayable evidence. Probabilistic
-intelligence, deterministic execution: model output is untrusted data, never
-authority.
+BloodJev is a native Blood decision library, CLI and SDK. It compiles typed
+TOML decision contracts offline, computes deterministic fingerprints, executes
+deterministically through fixture or fake providers (and, behind the security
+gate, the TypeSafe live API), applies caller-owned policy, and records
+replayable evidence. Probabilistic intelligence, deterministic execution:
+model output is untrusted data, never authority.
 
-- Contracts: PyJev-compatible schema 1/2 TOML with Noul, Choice, Score, Box and
-  mixed named bundles. Fingerprints match pinned PyJev v0.2.1.
-- Execution: one request per evaluation, typed results, fail-closed decoding,
-  explicit provider selection. No retries, no fallback, no foreign runtime.
-- Policy: inclusive confidence/probability policies with atomic bundle
-  disposition. Rejections carry stable reason codes, never actionable values.
-- Evidence: versioned JSONL records with deterministic ids, offline replay and
-  separately authorized policy reevaluation.
-- Showcase: eight executable native demos behind one command (see
-  [docs/showcase.md](docs/showcase.md)).
+## Status vocabulary
+
+Every claim in this repository uses one of five labels:
+
+| Label | Meaning |
+|---|---|
+| implemented | the code exists and is exercised by the test suite |
+| offline verified | verified against local fixtures/fakes with no network |
+| live verified | verified against the live provider with recorded evidence |
+| blocked | cannot proceed until a named approval or condition exists |
+| experimental | usable but explicitly not covered by compatibility claims |
 
 ## Support matrix
 
 | Capability | Status | Evidence |
 |---|---|---|
-| Contract compile/validate/fingerprints (Noul/Choice/Score/Box/Bundle) | verified | `blood test`, upstream goldens in `src/contracts/parser.blood` and `src/contracts/fingerprint.blood` |
-| System One codec (POST /v1/systemone, GET /v1/models) | verified offline | [docs/system-one-conformance.md](docs/system-one-conformance.md), `src/protocol/system_one/` tests |
-| Fixture provider (provenance-labeled, identity-matched) | verified | `src/fixture_provider.blood` tests |
-| Fake provider (legacy deterministic) | verified, unchanged | `src/providers.blood`, `src/engine.blood` tests |
-| Typed state validation and projection | verified | `src/state/{projection,schema_io,types,validation}.blood` |
-| Recording and offline replay | verified | `src/evidence/{record,replay,storage,tests,types}.blood` |
-| Live TypeSafe HTTPS | **blocked** | [docs/security-model.md](docs/security-model.md); zero network calls by construction |
+| Contract compile/validate/fingerprints (Noul/Choice/Score/Box/Bundle) | offline verified | upstream goldens in `src/contracts/`, `blood test` |
+| System One codec (POST /v1/systemone, GET /v1/models) | offline verified | [docs/system-one-conformance.md](docs/system-one-conformance.md), pinned `docs/spec/typesafe-openapi.json` |
+| Profiles, config resolution, atomic config operations | offline verified | [docs/profiles.md](docs/profiles.md), `src/config/` |
+| Credential abstraction (redacted `Secret`, memory store, login/logout) | offline verified | [docs/credentials.md](docs/credentials.md), `src/auth/` |
+| Fixture provider (provenance-labeled, identity-matched) | offline verified | `src/fixture_provider.blood` |
+| Fake provider (legacy deterministic) | offline verified | `src/providers.blood`, `src/engine.blood` |
+| `JevClient` SDK facade (primitives, evaluate, bundle, models) | offline verified | `src/client.blood`, [examples/](examples/) |
+| CLI: validate/compile/provider-info/decide/replay/demo/models/ask/classify/score/locate/init/auth/config/profile/doctor | offline verified | [docs/api-cli.md](docs/api-cli.md), `cli/tests.blood` |
+| Explicit opt-in evidence recording (`decide --record`) | offline verified | [docs/evidence-recording.md](docs/evidence-recording.md) |
+| Terminal playground | offline verified | [docs/playground.md](docs/playground.md) |
+| Eight applications with real input and documented samples | offline verified | [apps/](apps/), [docs/showcase.md](docs/showcase.md) |
+| External consumer package (facade import, offline decision, unrelated cwd) | offline verified | [docs/package-installation.md](docs/package-installation.md) |
+| Deterministic CI, secret scanning, artifact inspection | offline verified | [docs/testing-and-ci.md](docs/testing-and-ci.md), `scripts/` |
+| Verified bounded TLS transport (AWS-LC backend) | implemented, gate closed | [docs/transport-backend-adr.md](docs/transport-backend-adr.md), [docs/activation-plan.md](docs/activation-plan.md) |
+| Live TypeSafe decisions and discovery | blocked | BJ-017 gate closed; approved budgeted checks ready in `src/transport/live_checks.blood`, maintainer-run evidence pending |
+| Registry publication/install | blocked | no publish command in Blood 0.0.28; see [docs/package-installation.md](docs/package-installation.md) |
+| Web playground UI | experimental follow-up | not in 0.3.0 |
 | Liquid provider parity | not in scope | follow-up only |
 
-The fixture provider runs the real codec, normalization and policy path against
-provenance-labeled local files. Fixture values are **synthetic authored data**,
-never model output, and every report says so. Live support would require the
-security gate in `docs/security-model.md` plus separate live verification; it is
-not claimed in 0.2.0.
+Fixture and demo values are **synthetic authored data**, never model output,
+and every report says so. No production support is claimed: the live gate is
+closed and live smoke evidence does not yet exist.
 
-## Build and verify
+## Install and build
 
-Requires Clang 16+ and Blood `0.0.28` (pinned in `package.blood`, TOML
-dependency locked in `package.lock`).
+Linux x86_64 with glibc is the only tested platform. Blood 0.0.28 is pinned
+in `package.blood`, `package.lock` and `workspace.blood`.
 
-```sh
+```text
+git clone <repository> bloodjev && cd bloodjev
 blood check
-blood test --show-output          # VM engine
-blood test --engine native        # native engine
+blood test --show-output
+blood test --engine native --show-output
 blood lint
-blood build -o target/bloodjev
+blood build bloodjev.main -o ./target/bloodjev
 ```
 
-Current result on Linux x86_64: 130/130 tests on both engines, 0 lint findings,
-clean build (recorded in Taskledger run-0002, see [docs/compatibility.md](docs/compatibility.md)).
+Registry installation is blocked (no publication mechanism exists in the
+toolchain). Verified local consumption from an external package, including
+the workspace and capability requirements, is documented in
+[docs/package-installation.md](docs/package-installation.md).
 
-## Quickstart
+## Journey 1: offline decisions in one minute
 
-```sh
-# offline contract tooling (no credentials, no network)
-target/bloodjev validate my-contract.toml
-target/bloodjev compile my-contract.toml
-target/bloodjev provider-info
+No credentials, no network, exit codes 0 accepted, 3 rejected, 2 usage, 1
+execution failure.
 
-# decide through the real pipeline with provenance-labeled fixtures
-target/bloodjev demo bloodguard --case safe-read --provider fixture
-
-# machine-readable decide (exit 0 accept, 3 policy rejection, 2 usage, 1 execution)
-target/bloodjev decide contract.toml --provider fixture --decision billing --state state.json
+```text
+./target/bloodjev provider-info
+./target/bloodjev validate apps/bloodguard/sample-action.json
+./target/bloodjev models list
+./target/bloodjev ask --question "Is this a billing issue?" --context "My invoice is wrong."
 ```
 
-Contract example:
+`ask` and the quick commands use the deterministic fake provider offline.
+Decisions through contracts use fixtures or fakes explicitly:
 
-```toml
-[pyjev]
-schema = 2
-
-[decision.billing]
-type = 'noul'
-question = 'Is this message about billing?'
-model = 'jev-latest'
-policy = 'gate'
-
-[policy.gate]
-type = 'probability'
-at_least = 0.9
+```text
+./target/bloodjev decide apps/bloodguard/sample-action.json --provider fixture --decision action-screen \
+  --fixtures tests/fixtures/demos/bloodguard
 ```
 
-Machine mode emits exactly one JSON object on stdout; diagnostics go to stderr;
-no ANSI escapes appear in JSON.
+## Journey 2: your first SDK program
 
-## Generated demo reports
+A complete external consumer package lives outside this repository; the
+minimal program is:
 
-All eight demos are offline and deterministic; each prints a report with
-fixture provenance. The BloodVision flagship embeds a synthetic 64x48 workbench
-image and renders validated overlays in a self-contained SVG:
-
-```sh
-target/bloodjev demo bloodvision --case red-component --provider fixture
+```blood
+let client = bloodjev.JevClient.with_transport(bloodjev.Transport.Scripted(...))
+match bloodjev.JevClient.noul(mut client, "Is this a billing issue?", "My invoice is wrong.", .None, .None) {
+    .Ok(.Ungated(judgment)) => /* application-owned decision */,
+    ...
+}
 ```
 
-Output (abridged): a report header with provenance, the five question judgments,
-and an SVG whose `rect` coordinates map the documented normalized box
-(0.1875..0.6875 x 0.21..0.67) to the exact pixel rectangle `x=12 y=10 width=32
-height=22` of the known-geometry fixture image. See [docs/showcase.md](docs/showcase.md)
-for every case and its expected outcome.
+Six minimal SDK examples with READMEs, samples and tests are in
+[examples/](examples/): noul, choice, score, box, atomic bundle, and
+contract-driven evaluation with documented model selection.
 
-## Security
+## Journey 3: profiles and credentials
 
-Model output is data. It is never executed, never becomes markup (all rendering
-escapes text), and never overrides deterministic authorization. See
-[docs/security-model.md](docs/security-model.md) for the threat model, the
-BJ-017 gate decision, credential rules and the failure taxonomy. Probabilistic
-screening (BloodSentinel) is defense-in-depth, not a security boundary.
+```text
+./target/bloodjev config show
+./target/bloodjev profile list
+./target/bloodjev auth status
+./target/bloodjev doctor
+```
+
+Credentials are never accepted as arguments. `auth login --stdin` is the only
+automation input and is refused before any key read while the transport gate
+is closed. The send boundary reads `BLOODJEV_API_KEY`; there is no key file
+on disk. See [docs/credentials.md](docs/credentials.md) for storage
+protection and provider-side key revocation guidance.
+
+## Journey 4: your first live decision
+
+**Blocked in 0.3.0.** The verified TLS transport is implemented and wired
+behind the BJ-017 gate, which stays closed pending the permanent security
+review ([docs/security-model.md](docs/security-model.md),
+[docs/activation-plan.md](docs/activation-plan.md)). Selecting live fails
+closed before any network, credential or request work:
+
+```text
+./target/bloodjev ask --question "Q" --context "c" --provider typesafe
+# -> exit 2: provider typesafe is unavailable: live transport is security-gated
+```
+
+The approved budgeted live checks (discovery, one decision, four primitives,
+one bundle, one consumer check) are ready and self-skip without a credential.
+No live result is claimed anywhere in this release.
+
+## Journey 5: applications and the playground
+
+Eight applications take real input as one JSON document with documented
+schemas and sample files:
+
+```text
+./target/bloodjev demo list
+./target/bloodjev demo run bloodguard --case safe-read --provider fixture
+./target/bloodjev demo run bloodsentinel --case custom --provider fixture --input apps/bloodsentinel/sample-content.json
+```
+
+Each app has a README with input schema, limits, expected output shape,
+privacy and cost notes ([apps/](apps/), [docs/showcase.md](docs/showcase.md)).
+
+The terminal playground executes only on explicit `:execute`, requires upload
+consent for live image transfers, shows the request budget, and exports
+sanitized evidence only on explicit request ([docs/playground.md](docs/playground.md)):
+
+```text
+./target/bloodjev playground --provider script --input responses.jsonl
+```
+
+## Journey 6: recording and replay
+
+```text
+./target/bloodjev decide apps/bloodguard/sample-action.json --provider fixture --decision action-screen \
+  --fixtures tests/fixtures/demos/bloodguard --record artifacts/records.jsonl
+./target/bloodjev demo run bloodreplay --case custom --provider fixture --input apps/bloodreplay/sample-evidence.json
+```
+
+Recording is explicit and opt-in; records hold identities, codes and
+judgment values (documented tradeoff) and never raw state or credentials
+([docs/evidence-recording.md](docs/evidence-recording.md)).
+
+## Data sent to the service and costs
+
+Offline commands send nothing anywhere. A live call (once the gate opens)
+sends the question, context and, only with explicit consent, the image asset
+to `https://api.typesafe.ai` exactly once per decision or bundle; there are
+no retries, redirects, fallbacks or implicit discovery calls. Provider
+pricing is external to BloodJev and no cost claims are made; each command
+reports its provider call count.
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | modules, invariants, execution flow |
-| [docs/system-one-conformance.md](docs/system-one-conformance.md) | protocol conformance matrix against the pinned OpenAPI schema |
-| [docs/security-model.md](docs/security-model.md) | threat model, live gate decision, remediation task |
-| [docs/fixture-provenance.md](docs/fixture-provenance.md) | fixture kinds, manifests, asset provenance |
-| [docs/api-cli.md](docs/api-cli.md) | library API and CLI reference |
-| [docs/showcase.md](docs/showcase.md) | showcase index with expected outputs |
-| [docs/compatibility.md](docs/compatibility.md) | historical evidence and current results |
-| [docs/release-notes-0.2.0.md](docs/release-notes-0.2.0.md) | proposed 0.2.0 notes and remaining risks |
-| [docs/package-installation.md](docs/package-installation.md) | verified local consumption, blocked registry publication, native dependencies and platform support |
-| [CHANGELOG.md](CHANGELOG.md) | change log |
+| [docs/api-cli.md](docs/api-cli.md) | API and CLI reference |
+| [docs/profiles.md](docs/profiles.md) | profile schema and resolution |
+| [docs/credentials.md](docs/credentials.md) | credential storage and revocation |
+| [docs/contract-execution.md](docs/contract-execution.md) | contract execution guide |
+| [docs/image-upload.md](docs/image-upload.md) | image input and upload consent |
+| [docs/evidence-recording.md](docs/evidence-recording.md) | recording, replay, redaction |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | troubleshooting guide |
+| [docs/application-integration.md](docs/application-integration.md) | integrating the SDK |
+| [examples/](examples/) | six SDK examples |
+| [docs/playground.md](docs/playground.md) | terminal playground |
+| [docs/architecture.md](docs/architecture.md) | architecture and module map |
+| [docs/security-model.md](docs/security-model.md) | security ADR and gate status |
+| [docs/transport-backend-adr.md](docs/transport-backend-adr.md) | TLS backend decision record |
+| [docs/compatibility.md](docs/compatibility.md) | compatibility matrix |
+| [docs/testing-and-ci.md](docs/testing-and-ci.md) | test layers and CI |
+| [docs/package-installation.md](docs/package-installation.md) | consumption and distribution |
+| [docs/release-notes-0.3.0.md](docs/release-notes-0.3.0.md) | release notes |
+| [docs/handoff.md](docs/handoff.md) | final handoff and remaining work |
 
 ## Limitations
 
-- Live HTTPS is blocked: every available Blood TLS package declares itself
-  unaudited and not for production. The complete live path exists and fails
-  closed with zero network calls; see the remediation task
-  `typesafe-live-security`.
-- The JSON Schema support is a documented bounded subset; `pattern`, `$ref` and
-  composition keywords are rejected explicitly (no audited regex engine).
-- Multipart request bodies and `Asset.part` are rejected; inline base64 assets
-  are supported.
-- A separate example package cannot import BloodJev yet: Blood package tooling
-  installs published `source: .Blood` dependencies and BloodJev is not
-  published. The eight demos are the verified in-repo consumers.
-- Bundle fingerprints follow pinned PyJev semantics; 0.1.0 fingerprint fixtures
-  are unchanged.
+- Live transport is implemented but gated closed; no live behavior is
+  verified or claimed.
+- Registry publication and `blood pkg add bloodjev` installation are blocked
+  (no publish command exists in the pinned toolchain).
+- Linux x86_64/glibc only; other platforms are untested and unsupported by
+  claim.
+- Fixture demo values are synthetic; they are not model output.
+- No production support, no SLA, and no security guarantee is claimed.
 
 ## License
 
-Apache-2.0. The synthetic workbench image fixture is original generated content
-under the same license ([tests/fixtures/system_one/ASSETS.md](tests/fixtures/system_one/ASSETS.md)).
+Apache-2.0. See [LICENSE](LICENSE). The vendored `tls`/`tls.awslc` packages
+carry their own licenses ([docs/tls-vendor-provenance.md](docs/tls-vendor-provenance.md)).

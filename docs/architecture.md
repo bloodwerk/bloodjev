@@ -34,9 +34,15 @@ Blood application / CLI / showcase demo
 | `src/policy.blood` | inclusive policies, atomic bundle disposition with per-child diagnostics |
 | `src/engine.blood` | capability preflight, wire evaluation, named judgments, request construction |
 | `src/providers.blood` | legacy fake provider (unchanged semantics) |
-| `cli/` | request types and parsing, machine JSON rendering, command dispatch, bounded input/output and the `cli/main.blood` entry point |
 | `src/image.blood` | image validation, box-to-pixel mapping, escaped self-contained SVG |
-| `apps/*/main.blood` | eight showcase demos; shared helpers are in `src/demo.blood` |
+| `cli/` | request types and parsing, machine JSON rendering, command dispatch, bounded input/output, the terminal playground and the `cli/main.blood` entry point |
+| `src/client.blood` | `JevClient` SDK facade: profiles, injected transports, explicit model discovery, typed primitives and contract/bundle evaluation |
+| `src/config/` | versioned profile schema, strict resolution, atomic config operations |
+| `src/auth/` | redacted secret abstraction, memory store, login lifecycle, fail-closed persistent storage |
+| `src/transport/https.blood` | verified bounded HTTPS/1.1 client over `std.sys.Net` + sans-I/O `tls.Tls` (single origin, no redirects/retries/proxies, bounded framing, cancellation) |
+| `src/transport/live_checks.blood` | opt-in budgeted live checks with redacted evidence recording |
+| `apps/*/main.blood` | eight applications with real-input modes and canned cases; shared helpers are in `src/demo.blood` |
+| `examples/` | six minimal SDK consumers with READMEs, samples and tests |
 | `lib.blood` | public API surface documentation |
 
 ## Execution invariants
