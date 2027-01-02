@@ -28,16 +28,18 @@ pub struct PlaygroundSession {
 const PLAYGROUND_EXPORT_DIR: str = "artifacts/playground"
 
 priv fn playground_help() -> str {
-    "playground commands (nothing executes until :execute)\n  :help                         show this help\n  :show                         show current inputs and budget\n  :provider script|typesafe     report provider selection (restart to change)\n  :model ID                     set the model override (no call)\n  :kind noul|choice|score|box   select the decision kind (no call)\n  :question TEXT                set the question\n  :context TEXT                 set the context\n  :choices a,b,c                set the choice set (kind choice)\n  :image FILE                   set the image asset (kind box)\n  :policy 0.9|none             set or clear the policy threshold\n  :confirm-upload yes           consent to live image upload\n  :cancel                       cancel the next execute before it is sent\n  :execute                      run exactly one provider call\n  :export contract              write the nonsecret contract (explicit)\n  :export evidence              write sanitized evidence (explicit)\n  :clear                        reset inputs (no call)\n  :quit                         leave the playground\nlimits: question 4096 bytes, context 65536 bytes, choices 2..255 of 256 bytes, image 4 MiB.\nexports land in ${PLAYGROUND_EXPORT_DIR}/ and never contain auth headers or secrets."
+    "playground commands (nothing executes until :execute)\n  :help                         show this help\n  :show                         show current inputs, provenance and budget\n  :status                       show provider, live gate, credential presence and budget\n  :validate                     validate the current contract offline (no call)\n  :provider script|typesafe     report provider selection (restart to change)\n  :model ID                     set the model override (no call)\n  :kind noul|choice|score|box   select the decision kind (no call)\n  :question TEXT                set the question\n  :context TEXT                 set the context\n  :choices a,b,c                set the choice set (kind choice)\n  :image FILE                   set the image asset (kind box)\n  :policy 0.9|none             set or clear the policy threshold\n  :confirm-upload yes           consent to live image upload\n  :cancel                       cancel the next execute before it is sent\n  :execute                      run exactly one provider call\n  :export contract              write the nonsecret contract (explicit)\n  :export evidence              write sanitized evidence (explicit)\n  :clear                        reset inputs (no call)\n  :quit                         leave the playground\nlimits: question 4096 bytes, context 65536 bytes, choices 2..255 of 256 bytes, image 4 MiB.\nexports land in ${PLAYGROUND_EXPORT_DIR}/ and never contain auth headers or secrets."
 }
 
-priv fn playground_show(session: PlaygroundSession) -> str {
+priv fn playground_show(session: PlaygroundSession) -> str needs { std.sys.Env } {
     let threshold = match session.policy_threshold {
         .Some(value) => std.text.show(value),
         .None => "none",
     }
     let image = if session.image_path.trim().is_empty() { "none" } else { session.image_path }
-    "provider: ${session.provider_label}\nkind: ${session.kind}\nmodel: ${match session.model { .Some(value) => value, .None => "(profile default)" }}\nquestion: ${if session.question.trim().is_empty() { "(unset)" } else { session.question }}\ncontext: ${if session.context.trim().is_empty() { "(unset)" } else { "(set)" }}\nchoices: ${std.text.show(session.choices.len())}\nimage: ${image}\npolicy threshold: ${threshold}\nupload consent: ${if session.upload_confirmed { "given" } else { "not given" }}\nrequest budget: 1 provider call per :execute; session calls: ${std.text.show(session.calls)}"
+    let credential = if std.sys.Env.var("BLOODJEV_API_KEY") is .Some(_) { "environment (present; value never shown)" } else { "none" }
+    let gate = if session.live { "closed (BJ-017)" } else { "not applicable (offline scripted)" }
+    "provider: ${session.provider_label}\nkind: ${session.kind}\nmodel: ${match session.model { .Some(value) => value, .None => "(profile default)" }}\nquestion: ${if session.question.trim().is_empty() { "(unset)" } else { session.question }}\ncontext: ${if session.context.trim().is_empty() { "(unset)" } else { "(set)" }}\nchoices: ${std.text.show(session.choices.len())}\nimage: ${image}\npolicy threshold: ${threshold}\nupload consent: ${if session.upload_confirmed { "given" } else { "not given" }}\nlive gate: ${gate}\ncredential source: ${credential}\nrequest budget: 1 provider call per :execute; session calls: ${std.text.show(session.calls)}"
 }
 
 // The exported contract is the nonsecret decision spec only: kind, question,
@@ -245,6 +247,25 @@ pub fn playground_step(move session: PlaygroundSession, line: str) -> (Playgroun
     }
     if command == ":show" {
         return (session, playground_show(session))
+    }
+    if command == ":status" {
+        return (session, playground_show(session))
+    }
+    if command == ":validate" {
+        let text = playground_contract_text(session)
+        match compile_contract(text) {
+            .Ok(compiled) => {
+                let fingerprint = match compiled.fingerprints.get_view(0) {
+                    .Some(item) => item.fingerprint.clone(),
+                    .None => "",
+                }
+                return (session, "contract valid offline (zero requests); fingerprint: ${fingerprint}")
+            },
+            .Err(error) => {
+                let _ = error
+                return (session, "error: contract is invalid (only valid choice labels and question text can be exported); zero requests")
+            },
+        }
     }
     if command == ":quit" {
         return (session, "bye")

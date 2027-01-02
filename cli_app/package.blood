@@ -1,0 +1,11 @@
+Package {
+    entry: "bloodjev_cli.main"
+    name: "bloodjev_cli"
+    version: "0.3.0"
+
+    deps: [
+        Dep { name: "bloodjev", source: .Path { path: ".." }, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "tls", source: .Path { path: "../vendor/tls" }, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Path { path: "../vendor/tls.awslc" }, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

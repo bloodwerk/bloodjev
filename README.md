@@ -38,8 +38,9 @@ Every claim in this repository uses one of five labels:
 | Deterministic CI, secret scanning, artifact inspection | offline verified | [docs/testing-and-ci.md](docs/testing-and-ci.md), `scripts/` |
 | Verified bounded TLS transport (AWS-LC backend) | implemented, gate closed | [docs/transport-backend-adr.md](docs/transport-backend-adr.md), [docs/activation-plan.md](docs/activation-plan.md) |
 | Live TypeSafe decisions and discovery | blocked | BJ-017 gate closed; approved budgeted checks ready in `src/transport/live_checks.blood`, maintainer-run evidence pending |
-| Registry publication/install | blocked | no publish command in Blood 0.0.28; see [docs/package-installation.md](docs/package-installation.md) |
-| Web playground UI | experimental follow-up | not in 0.3.0 |
+| Registry publication/install | blocked | no publish command in Blood 0.0.30; see [docs/package-installation.md](docs/package-installation.md) |
+| Browser Studio | blocked | native listener capability unavailable; terminal fallback documented in [docs/studio.md](docs/studio.md) |
+| Showcase runner and offline playground controls | offline verified | `bloodjev showcase`, `:status`, `:validate`; [docs/showcase.md](docs/showcase.md), [docs/playground.md](docs/playground.md) |
 | Liquid provider parity | not in scope | follow-up only |
 
 Fixture and demo values are **synthetic authored data**, never model output,
@@ -48,8 +49,10 @@ closed and live smoke evidence does not yet exist.
 
 ## Install and build
 
-Linux x86_64 with glibc is the only tested platform. Blood 0.0.28 is pinned
-in `package.blood`, `package.lock` and `workspace.blood`.
+Linux x86_64 with glibc is the only tested platform. Blood 0.0.30 is pinned
+in `package.blood`, `package.lock` and `workspace.blood`. The current source
+is a v0.4.0 prerelease draft; the manifest stays at 0.3.0 while restricted
+gates remain blocked ([docs/release-notes-0.4.0.md](docs/release-notes-0.4.0.md)).
 
 ```text
 git clone <repository> bloodjev && cd bloodjev
@@ -57,7 +60,7 @@ blood check
 blood test --show-output
 blood test --engine native --show-output
 blood lint
-blood build bloodjev.main -o ./target/bloodjev
+blood build bloodjev_cli.main -o ./target/bloodjev
 ```
 
 Registry installation is blocked (no publication mechanism exists in the
@@ -119,7 +122,7 @@ protection and provider-side key revocation guidance.
 
 ## Journey 4: your first live decision
 
-**Blocked in 0.3.0.** The verified TLS transport is implemented and wired
+**Blocked in the v0.4.0 prerelease.** The verified TLS transport is implemented and wired
 behind the BJ-017 gate, which stays closed pending the permanent security
 review ([docs/security-model.md](docs/security-model.md),
 [docs/activation-plan.md](docs/activation-plan.md)). Selecting live fails
@@ -156,6 +159,12 @@ sanitized evidence only on explicit request ([docs/playground.md](docs/playgroun
 ./target/bloodjev playground --provider script --input responses.jsonl
 ```
 
+The default-offline showcase runner and Studio status:
+
+```text
+./target/bloodjev showcase
+./target/bloodjev studio   # exit 2: documented blocker; use playground
+```
 ## Journey 6: recording and replay
 
 ```text
@@ -197,7 +206,11 @@ reports its provider call count.
 | [docs/compatibility.md](docs/compatibility.md) | compatibility matrix |
 | [docs/testing-and-ci.md](docs/testing-and-ci.md) | test layers and CI |
 | [docs/package-installation.md](docs/package-installation.md) | consumption and distribution |
-| [docs/release-notes-0.3.0.md](docs/release-notes-0.3.0.md) | release notes |
+| [docs/release-notes-0.4.0.md](docs/release-notes-0.4.0.md) | current prerelease notes and blockers |
+| [docs/bj4-001-baseline.md](docs/bj4-001-baseline.md) | v0.4.0 baseline and traceability |
+| [docs/bj4-002-credentials-decision.md](docs/bj4-002-credentials-decision.md) | credential backend decision and threat model |
+| [docs/studio.md](docs/studio.md) | Studio blocker and terminal fallback |
+| [docs/release-notes-0.3.0.md](docs/release-notes-0.3.0.md) | previous release notes |
 | [docs/handoff.md](docs/handoff.md) | final handoff and remaining work |
 
 ## Limitations

@@ -11,17 +11,18 @@ fn cli_error(exit_code: u8, message: str) -> CliOutput {
 
 
 
-pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
-        let args = std.os.args()
-        let request = match parse_cli(args.view_of()) {
-            .Ok(request) => request,
-            .Err(()) => return emit_or_fail(cli_error(2, CLI_USAGE)),
-        }
-        let inputs = match read_inputs(request.clone()) {
-            .Ok(inputs) => inputs,
-            .Err(output) => return emit_or_fail(output),
-        }
-        emit_or_fail(run_cli_inputs(args.view_of(), inputs))
+// Standalone CLI binary entry lives in the `bloodjev_cli` workspace member
+// so this library package remains consumable by external packages on Blood
+// 0.0.30 (a dependency's main cannot provide host/FFI layers).
+pub fn run_program() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let args = std.os.args()
+    let request = match parse_cli(args.view_of()) {
+        .Ok(request) => request,
+        .Err(()) => return emit_or_fail(cli_error(2, CLI_USAGE)),
     }
+    let inputs = match read_inputs(request.clone()) {
+        .Ok(inputs) => inputs,
+        .Err(output) => return emit_or_fail(output),
+    }
+    emit_or_fail(run_cli_inputs(args.view_of(), inputs))
 }

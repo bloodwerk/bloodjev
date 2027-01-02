@@ -29,7 +29,7 @@ priv fn client_capabilities() -> ProviderCapabilities {
         score: true,
         box: true,
         max_choice_options: 255,
-        max_score_levels: 32,
+        max_score_levels: 10,
     }
 }
 
@@ -102,7 +102,7 @@ pub struct ClientModelCache {
 
 pub enum ClientBinding {
     Offline,
-    Profile { name: str, origin: str, model: Option<str> },
+    Profile { name: str, origin: str, model: Option<str>, timeout_ms: u64 },
 }
 
 pub struct JevClient {
@@ -141,7 +141,7 @@ pub fn JevClient.from_profile(profile_name: str, model_override: Option<str>) ->
     }
     .Ok(JevClient {
         transport: .Typesafe(TypesafeTransport { security_gate_passed: false }),
-        binding: .Profile { name: profile_name.clone(), origin: resolved.base_url.clone(), model: resolved.model },
+        binding: .Profile { name: profile_name.clone(), origin: resolved.base_url.clone(), model: resolved.model, timeout_ms: resolved.timeout_ms },
         cache: empty_cache(),
     })
 }
@@ -149,9 +149,9 @@ pub fn JevClient.from_profile(profile_name: str, model_override: Option<str>) ->
 priv fn profile_identity(binding: ClientBinding) -> str {
     match binding {
         .Offline => "offline",
-        .Profile { name, origin, model } => {
+        .Profile { name, origin, model, timeout_ms } => {
             let model_part = model ?? ""
-            "${origin}|${name}|${model_part}"
+            "${origin}|${name}|${model_part}|${timeout_ms}"
         },
     }
 }
@@ -169,6 +169,20 @@ priv fn select_model(binding: ClientBinding, explicit: Option<str>, contract_mod
                 .Offline => .None,
             },
         },
+    }
+}
+
+priv fn client_origin(binding: ClientBinding) -> str {
+    match binding {
+        .Offline => "https://api.typesafe.ai",
+        .Profile { origin, .. } => origin.clone(),
+    }
+}
+
+priv fn client_timeout_ms(binding: ClientBinding) -> u64 {
+    match binding {
+        .Offline => 60000,
+        .Profile { timeout_ms, .. } => timeout_ms,
     }
 }
 
@@ -212,12 +226,12 @@ priv fn client_execute(mut client: JevClient, move decision: DecisionContract, m
         .Ok(body) => body,
         .Err(error) => return .Err(.Wire(error)),
     }
-    let endpoint = match TransportEndpoint.new("https://api.typesafe.ai", "/v1/systemone") {
+    let endpoint = match TransportEndpoint.new(client_origin(client.binding), "/v1/systemone") {
         .Ok(endpoint) => endpoint,
         .Err(failure) => return .Err(.Transport(failure)),
     }
     let headers = system_one_headers(wired)
-    let transport_request = match TransportRequest.new(.Post, endpoint, headers, body, 60000, 1048576) {
+    let transport_request = match TransportRequest.new(.Post, endpoint, headers, body, client_timeout_ms(client.binding), 1048576) {
         .Ok(request) => request,
         .Err(failure) => return .Err(.Transport(failure)),
     }
@@ -891,7 +905,7 @@ test "sdk model selection uses explicit then contract then profile default" prov
     assert select_model(.Offline, .Some("contract-model"), .Some("contract-model")) == .Some("contract-model")
     assert select_model(.Offline, .Some("explicit-model"), .None) == .Some("explicit-model")
     assert select_model(.Offline, .None, .Some("contract-model")) == .Some("contract-model")
-    assert select_model(.Profile { name: "personal", origin: "https://api.typesafe.ai", model: .Some("profile-model") }, .None, .None) == .Some("profile-model")
+    assert select_model(.Profile { name: "personal", origin: "https://api.typesafe.ai", model: .Some("profile-model"), timeout_ms: 30000 }, .None, .None) == .Some("profile-model")
 }
 
 test "sdk malformed and failed responses stay typed" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
@@ -972,4 +986,21 @@ test "sdk from_profile validates locally and stays fail closed" provide { std.sy
         }
         std.r#test.TempDir.close_quiet(temp)
     }
+}
+
+test "sdk capabilities match protocol limits and profile timeout flows to client binding" {
+    let capabilities = client_capabilities()
+    assert capabilities.max_choice_options == 255
+    assert capabilities.max_score_levels == 10
+
+    let binding = ClientBinding.Profile {
+        name: "personal",
+        origin: "https://api.typesafe.ai",
+        model: .Some("jev-preview"),
+        timeout_ms: 45000,
+    }
+    assert client_origin(binding) == "https://api.typesafe.ai"
+    assert client_timeout_ms(binding) == 45000
+    assert client_origin(.Offline) == "https://api.typesafe.ai"
+    assert client_timeout_ms(.Offline) == 60000
 }

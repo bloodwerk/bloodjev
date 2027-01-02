@@ -1,0 +1,7 @@
+namespace bloodjev_cli
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+        bloodjev.run_program()
+    }
+}

@@ -19,3 +19,12 @@ Credential values are bounded to 4 KiB and reject empty strings and control byte
 Live TypeSafe transport remains blocked. `auth_login_preflight()` returns `LiveGateClosed` before any input operation. It does not prompt, read stdin, inspect credentials, or call the network. A later CLI login handler must call this preflight before using either the no-echo terminal reader or bounded stdin reader. Storing a value is not evidence that it was verified.
 
 The internal terminal reader uses `std.sys.Tty.prompt_no_echo` with a fixed maximum length. Piped stdin is read with a bounded loop. These readers are not reached while the live gate is closed. CLI command wiring and verified login remain separate work.
+
+## v0.4.0 status
+
+The ordered resolver contract (explicit > `BLOODJEV_API_KEY` > profile stored)
+is implemented in `src/auth/credentials.blood` with fail-closed validation.
+`auth status` reports local source/backend/presence/gate without values;
+`auth verify` is an alias of `auth test`. Persistent storage remains blocked
+pending maintainer approval; the decision and threat model are in
+[docs/bj4-002-credentials-decision.md](bj4-002-credentials-decision.md).

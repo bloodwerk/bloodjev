@@ -97,3 +97,20 @@ never actionable judgment values.
   explicitly approved.
 - Hashes and fingerprints are identity, not signatures and not tamper-proof
   evidence.
+
+## v0.4.0 status (Blood 0.0.30)
+
+- BJ-017 remains **NOT PASSED / closed**. No live verification evidence exists
+  and no permanent activation approval has been recorded. The budgeted live
+  checks remain self-skipping without `BLOODJEV_API_KEY`; no live call was
+  made in this iteration.
+- Credential backend remains environment-only (`BLOODJEV_API_KEY`);
+  persistent storage is blocked pending approval
+  ([docs/bj4-002-credentials-decision.md](bj4-002-credentials-decision.md)).
+- `auth status` is local-only and never prints values; `auth login` still
+  fails closed before any prompt/stdin read; `auth verify` is gated.
+- Studio browser server is blocked (no approved native listener capability);
+  the terminal playground is the documented fallback
+  ([docs/studio.md](studio.md)).
+- Offline guarantees are unchanged: one request per logical evaluation, no
+  retries/redirects/fallback, redacted headers, hashes not signatures.

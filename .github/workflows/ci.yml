@@ -18,14 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Blood 0.0.28 is pinned in package.blood, package.lock and
+      # Blood 0.0.30 is pinned in package.blood, package.lock and
       # workspace.blood. Install the pinned toolchain with a checksum-verified
       # download; CI needs no API keys and makes no network calls beyond
       # toolchain installation and dependency fetch.
       - name: Install pinned Blood toolchain
         run: |
           sh -c 'set -eu
-          ver=0.0.28
+          ver=0.0.30
           base=https://github.com/anomalyco/blood/releases/download/v$ver
           curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
           curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
@@ -47,13 +47,14 @@ jobs:
         run: blood lint
 
       - name: Build
-        run: blood build bloodjev.main -o target/bloodjev
+        run: blood build bloodjev_cli.main -o target/bloodjev
 
       - name: Showcase smoke (offline, no credentials)
         run: |
           ./target/bloodjev demo bloodguard --case safe-read --provider fixture
           ./target/bloodjev demo bloodvision --case red-component --provider fixture
           ./target/bloodjev provider-info
+          ./target/bloodjev showcase
 
   # Integration: a minimal external consumer package (outside the checkout)
   # consumes the facade through a workspace path dependency and executes an
@@ -65,7 +66,7 @@ jobs:
       - name: Install pinned Blood toolchain
         run: |
           sh -c 'set -eu
-          ver=0.0.28
+          ver=0.0.30
           base=https://github.com/anomalyco/blood/releases/download/v$ver
           curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
           curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
@@ -81,8 +82,8 @@ jobs:
           mkdir -p "$ws/consumer"
           cat > "$ws/workspace.blood" <<EOF
           Workspace {
-              members: ["$repo", "$repo/vendor/tls", "$repo/vendor/tls.awslc", "consumer"]
-              toolchain: "0.0.28"
+              members: ["$repo", "$repo/cli_app", "$repo/vendor/tls", "$repo/vendor/tls.awslc", "consumer"]
+              toolchain: "0.0.30"
           }
           EOF
           cat > "$ws/consumer/package.blood" <<EOF
@@ -92,12 +93,15 @@ jobs:
               entry: "consumer.main"
               deps: [
                   Dep { name: "bloodjev", source: .Path { path: "../$repo" }, caps: [.Fs, .Random], allow_ffi: true }
+                  Dep { name: "tls", source: .Path { path: "../$repo/vendor/tls" }, caps: [.Fs] }
+                  Dep { name: "tls.awslc", source: .Path { path: "../$repo/vendor/tls.awslc" }, caps: [.Fs, .Random], allow_ffi: true }
               ]
           }
           EOF
           cat > "$ws/consumer/main.blood" <<EOF
           namespace consumer
           pub fn main() -> u8 needs { std.sys.Host } {
+              provide { std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
               let steps: Vec<bloodjev.ScriptedStep> = []
               steps.push(bloodjev.ScriptedStep.Respond {
                   status: 200,
@@ -111,6 +115,7 @@ jobs:
                       0
                   },
                   _ => 1,
+              }
               }
           }
           EOF
@@ -132,7 +137,7 @@ jobs:
       - name: Install pinned Blood toolchain
         run: |
           sh -c 'set -eu
-          ver=0.0.28
+          ver=0.0.30
           base=https://github.com/anomalyco/blood/releases/download/v$ver
           curl -fsSL "$base/blood-$ver-linux-x86_64.tar.gz" -o blood.tar.gz
           curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt

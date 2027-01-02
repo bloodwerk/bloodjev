@@ -134,3 +134,21 @@ Where upstream documents no exact numeric bound, the local bound is recorded as 
 ## Live readiness
 
 See `docs/security-model.md`. Live HTTPS support is gated on the BJ-017 evidence; until that gate passes, `typesafe` is reported unavailable by `provider-info` with a precise reason and performs zero network calls.
+
+## v0.4.0 review on Blood 0.0.30
+
+- Pinned spec digest remains `9effe21f1d0faf71176670bed554232678652a0332784f136649619dc989d917`
+  (`docs/spec/typesafe-openapi.json`, OpenAPI 3.1, info.version 0.2.0).
+- Endpoints, auth header (`Authorization: Bearer`), request/response
+  envelopes, error envelopes 400/422, primitive semantics and image/box rules
+  are unchanged from the pinned contract; no streaming, pricing or additional
+  endpoints were invented.
+- Local conformance/golden tests remain green; no live contract drift was
+  observed because no live request was authorized or made. Drift checks
+  against the upstream URL remain an explicitly approved live-adjacent step.
+- Client capability metadata now matches protocol limits exactly
+  (`max_choice_options: 255`, `max_score_levels: 10`).
+- Error mapping remains typed: 401/403 authentication, 429 rate limit, 5xx
+  server, other 4xx client request, malformed body wire error, transport
+  failure separate with no HTTP status; messages are redacted and exit codes
+  remain 0 accepted, 3 rejected, 2 usage/contract/capability, 1 execution.

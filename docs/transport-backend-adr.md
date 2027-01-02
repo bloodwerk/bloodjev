@@ -158,3 +158,19 @@ for both `security_gate_passed` values (`typesafe_send` fails closed; tests
 assert zero network calls and no credential reads). Live verification with a
 maintainer key and real authenticated smoke stays BLOCKED until a separate
 activation approval lands in task-0003; production readiness is not advertised.
+
+## v0.4.0 audit on Blood 0.0.30
+
+- Toolchain moved from 0.0.28 to 0.0.30; vendored `tls` / `tls.awslc`
+  provenance and pinned AWS-LC archives are unchanged.
+- Origin allowlist remains exactly `https://api.typesafe.ai`; credentials are
+  injected only at the send boundary, never forwarded to another origin.
+- The local TLS matrix remains passing: valid chain/host, wrong host, expired,
+  untrusted root, incomplete chain, SNI/no-SNI IP literal, plain HTTP,
+  same/cross-origin unfollowed redirects, malformed headers,
+  oversized/chunked/compressed bodies, connect/request deadlines,
+  cancellation, abrupt truncation, status classes, malformed JSON, concurrent
+  exchanges, canary redaction and zero network on rejection.
+- Residual risks unchanged: same-user local process trust, unaudited early
+  AWS-LC/vendor status, no guarantee against future upstream API drift until a
+  separately approved live check runs, and no production support claim.

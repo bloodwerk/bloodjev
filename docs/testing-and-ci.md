@@ -20,22 +20,26 @@ ordinary test dependency.
 | `verify` | `blood test --show-output` | unit, conformance, integration, regression (VM lane) |
 | `verify` | `blood test --engine native --show-output` | same suite on the native engine |
 | `verify` | `blood lint` | soundness and style (vendored trees excluded from expectations) |
-| `verify` | `blood build bloodjev.main -o target/bloodjev` | native build |
+| `verify` | `blood build bloodjev_cli.main -o target/bloodjev` | native build |
 | `verify` | `./target/bloodjev demo ... --provider fixture` | offline showcase smoke |
 | `consumer` | `blood pkg lock && blood check && blood build` plus a run from `/tmp` | external consumer integration (facade import, offline decision, unrelated cwd) |
 | `security` | `blood test -k matrix -k canary -k secret -k permission -k preflight -k cancel -k redact -k symlink -k escape` | isolated security, TLS and adversarial suites |
 | `hygiene` | `./scripts/secret-scan.sh` | deterministic secret scanning |
 | `hygiene` | `./scripts/inspect-dist.sh` | release artifact content inspection |
 
-The toolchain (Blood 0.0.28) is installed from a checksum-verified download
+The toolchain (Blood 0.0.30) is installed from a checksum-verified download
 and pinned in `package.blood`, `package.lock` and `workspace.blood`. CI makes
-no network calls beyond toolchain installation and dependency fetch.
+no network calls beyond toolchain installation and dependency fetch. No job
+receives API keys; the security lane runs locally only and live checks
+self-skip without `BLOODJEV_API_KEY`.
 
 ## Test layers and current counts
 
-Latest full run: `blood test --show-output` = 238/238 passed, `blood test
---engine native --show-output` = 238/238 passed, `blood lint` exit 0,
-`blood check` ok, `blood build` ok.
+Latest full run on Blood 0.0.30 (Linux x86_64): `blood test --show-output` =
+247/247 passed, `blood test --engine native --show-output` = 247/247 passed,
+`blood lint` exit 0 (vendored advice only), `blood check` ok, `blood build` ok,
+`showcase` zero provider calls. No live tests ran; live checks self-skip
+without a credential. Skips are reported separately and are not passes.
 
 | Layer | Where | Coverage highlights |
 |---|---|---|

@@ -46,7 +46,9 @@ fn run_request(request: CliRequest, inputs: CliInputs) -> CliOutput needs { std.
             run_demo_command(legacy)
         },
         .Playground => run_playground_command(request),
+        .Studio => run_studio_command(request),
         .Help => CliOutput { exit_code: 0, stdout: cli_help_text(), stderr: "" },
+        .Showcase => run_showcase_command(request),
         .Init => run_init_command(request),
         .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout => run_auth_command(request),
         .ConfigShow | .ConfigPath => run_config_command(request),

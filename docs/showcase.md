@@ -20,6 +20,19 @@ for demo in bloodguard bloodrouter bloodvision bloodui bloodaudit bloodsearch bl
 done
 ```
 
+Default-offline summary runner (all eight apps, fixture provenance, zero
+provider calls):
+
+```sh
+target/bloodjev showcase
+target/bloodjev showcase --provider typesafe --budget 2 --consent  # blocked while BJ-017 is closed
+```
+
+A live batch requires both explicit `--consent` and `--budget N`, stops at the
+cap and fails before any request while the gate is closed. No live showcase
+budget is authorized by the repository; live tests assert schema/invariants
+only when separately approved.
+
 | Demo | What it shows | Key expected outputs |
 |---|---|---|
 | `bloodguard` | semantic screening + deterministic deny-by-default authorization | `safe-read`: allow (0.97); `config-modify`: review (0.68); `db-delete`: deny (0.02); `missing-authority`: deny despite 0.95; `unknown-operation`: deny; `injected-instruction`: text treated as data; `malformed-response`/`transport-failure`: fail closed |

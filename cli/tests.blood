@@ -273,6 +273,8 @@ test "CLI refuses ambiguous stdin for contract and state" provide { std.sys.Host
             use_stdin: true,
             live: false,
             json_out: false,
+            budget: .None,
+            consent: false,
         }
         match read_inputs(request) {
             .Err(output) => {
@@ -683,5 +685,135 @@ test "CLI refuses empty input values before any work" provide { std.sys.Host, st
         assert empty_input.exit_code == 2
         let empty_choice = run_cli(["classify", "--question", "Q", "--choices", ""], "")
         assert empty_choice.exit_code == 2
+    }
+}
+
+test "CLI auth status reports environment presence without leaking values and verify stays blocked" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.unset("BLOODJEV_API_KEY")
+        let absent = run_cli(["auth", "status", "--profile", "personal"], "")
+        assert absent.exit_code == 0
+        assert absent.stdout.contains("\"credential_present\":false")
+        assert absent.stdout.contains("\"source\":\"none\"")
+        assert absent.stdout.contains("\"backend\":\"environment-only\"")
+        assert absent.stdout.contains("\"persistent_store\":\"unavailable\"")
+        assert absent.stdout.contains("\"gate\":\"closed\"")
+
+        let sentinel = "env-sentinel-auth-7c1e"
+        std.sys.Env.Test.set("BLOODJEV_API_KEY", sentinel)
+        let present = run_cli(["auth", "status", "--profile", "personal"], "")
+        assert present.exit_code == 0
+        assert present.stdout.contains("\"credential_present\":true")
+        assert present.stdout.contains("\"source\":\"environment\"")
+        assert !present.stdout.contains(sentinel)
+
+        let logout = run_cli(["auth", "logout", "--profile", "personal"], "")
+        assert logout.exit_code == 0
+        assert logout.stdout.contains("\"environment_override\":true")
+        assert !logout.stdout.contains(sentinel)
+
+        let verify = run_cli(["auth", "verify", "--profile", "personal"], "")
+        assert verify.exit_code == 2
+        assert verify.stdout.is_empty()
+        assert verify.stderr.contains("auth verify requires live transport")
+        assert !verify.stderr.contains(sentinel)
+
+        std.sys.Env.Test.set("BLOODJEV_API_KEY", "bad\nvalue")
+        let invalid = run_cli(["auth", "status", "--profile", "personal"], "")
+        assert invalid.exit_code == 0
+        assert invalid.stdout.contains("\"credential_present\":false")
+        assert invalid.stdout.contains("\"source\":\"environment\"")
+        assert !invalid.stdout.contains("bad")
+        std.sys.Env.Test.unset("BLOODJEV_API_KEY")
+    }
+}
+
+test "CLI doctor reports v0.4 local diagnostics and remediation without network" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("bloodjev-doctor-v4") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", std.r#test.TempDir.path(temp))
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Env.Test.unset("BLOODJEV_API_KEY")
+        let ready = run_cli(["profile", "create", "personal"], "")
+        assert ready.exit_code == 0
+        let local = run_cli(["doctor"], "")
+        assert local.exit_code == 0
+        assert local.stdout.contains("\"platform\":\"linux-x86_64\"")
+        assert local.stdout.contains("\"config_path\"")
+        assert local.stdout.contains("\"selected_profile\":\"personal\"")
+        assert local.stdout.contains("\"gate\":\"closed\"")
+        assert local.stdout.contains("\"credential_source\":\"none\"")
+        assert local.stdout.contains("\"remediation\"")
+        assert local.stdout.contains("\"typesafe\":\"blocked\"")
+        std.r#test.TempDir.close_quiet(temp)
+    }
+}
+
+test "CLI showcase runs all eight fixture journeys offline and gates live batch mode" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let offline = run_cli(["showcase"], "")
+        assert offline.exit_code == 0
+        assert cli_json_object(offline)
+        assert offline.stdout.contains("\"provider_calls\":0")
+        assert offline.stdout.contains("\"budget\":8")
+        assert offline.stdout.contains("\"name\":\"bloodguard\"")
+        assert offline.stdout.contains("\"name\":\"bloodreplay\"")
+        assert offline.stdout.contains("\"status\":\"ok\"")
+        assert offline.stderr.is_empty()
+
+        let missing_budget = run_cli(["showcase", "--provider", "typesafe", "--consent"], "")
+        assert missing_budget.exit_code == 2
+        assert missing_budget.stdout.is_empty()
+        assert missing_budget.stderr.contains("--budget")
+
+        let missing_consent = run_cli(["showcase", "--provider", "typesafe", "--budget", "2"], "")
+        assert missing_consent.exit_code == 2
+        assert missing_consent.stdout.is_empty()
+        assert missing_consent.stderr.contains("--consent")
+
+        let gated = run_cli(["showcase", "--provider", "typesafe", "--budget", "2", "--consent"], "")
+        assert gated.exit_code == 2
+        assert gated.stdout.is_empty()
+        assert gated.stderr.contains("zero provider calls")
+        assert gated.stderr.contains("BJ-017")
+
+        let offline_budget = run_cli(["showcase", "--budget", "2"], "")
+        assert offline_budget.exit_code == 2
+    }
+}
+
+test "CLI studio reports the documented blocker and points to the terminal fallback" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        let studio = run_cli(["studio"], "")
+        assert studio.exit_code == 2
+        assert studio.stdout.is_empty()
+        assert studio.stderr.contains("studio browser server is blocked")
+        assert studio.stderr.contains("playground")
+        assert studio.stderr.contains("docs/studio.md")
+    }
+}
+
+test "playground status shows provenance and validate works offline without calls" provide { std.sys.Host, std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.unset("BLOODJEV_API_KEY")
+        let session = playground_test_session([], false)
+        let (session, status) = playground_step(move session, ":status")
+        assert status.contains("live gate: not applicable")
+        assert status.contains("credential source: none")
+        assert status.contains("request budget:")
+        let (session, _) = playground_step(move session, ":question Is this billing?")
+        let (session, validated) = playground_step(move session, ":validate")
+        assert validated.contains("contract valid offline (zero requests)")
+        assert validated.contains("fingerprint:")
+        if session.client.transport is .Scripted(scripted) {
+            assert scripted.calls == 0
+        } else {
+            assert false
+        }
     }
 }

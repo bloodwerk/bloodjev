@@ -38,7 +38,9 @@ bloodjev locate --question TEXT --image FILE [...same input flags]
 bloodjev playground --provider script|typesafe [--input FILE] [--profile NAME] [--model ID]
 bloodjev init [DIR]
 bloodjev auth login [--profile NAME] [--stdin]
-bloodjev auth status|test|logout [--profile NAME]
+bloodjev auth status|test|verify|logout [--profile NAME]
+bloodjev showcase [--provider fixture] [--budget N --consent] [--fixtures DIR] [--model ID]
+bloodjev studio
 bloodjev config show | config path
 bloodjev profile list|create NAME|use NAME|remove NAME
 bloodjev doctor [--live]
@@ -69,6 +71,16 @@ bloodjev help
 - `playground`: terminal session with explicit `:execute` only, upload consent
   for live images, request budget display and sanitized explicit exports. See
   [docs/playground.md](playground.md).
+- `showcase`: default-offline runner for all eight demo apps emitting a JSON
+  summary with zero provider calls. Live batch mode requires explicit
+  `--budget N --consent` and stops while the gate is closed.
+- `studio`: reports the documented Studio blocker (see
+  [docs/studio.md](studio.md)); use `playground` as the terminal fallback.
+- `auth status` reports source/backend/presence/gate locally without secrets;
+  `auth verify` is an alias of `auth test` and remains blocked today.
+- `doctor` reports platform, config path, selected profile, credential
+  source/presence, gate, provider readiness and remediation without network
+  unless `--live` is explicitly passed (which is blocked).
 
 ### Exit codes (unchanged from 0.1.0)
 

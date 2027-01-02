@@ -39,7 +39,12 @@ typed code; nothing is retried silently.
 ## Live problems
 
 - `provider typesafe is unavailable: live transport is security-gated` - the
-  BJ-017 gate is closed in 0.3.0. This is expected; nothing is broken.
+  BJ-017 gate is closed in the v0.4.0 prerelease. This is expected; nothing is
+  broken. Live activation requires separate maintainer approval and evidence.
+- `auth login is blocked before reading the key` - login preflight remains
+  closed until local-only credential import is separately approved.
+- `studio browser server is blocked` - see [docs/studio.md](studio.md); use
+  the terminal playground fallback.
 - `credential.unavailable` - the live send boundary found no
   `BLOODJEV_API_KEY`. The failure happens before any connection.
 - `transport.request_rejected`, `transport.tls_rejected` - the bounded

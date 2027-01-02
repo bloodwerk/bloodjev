@@ -47,4 +47,81 @@ fn run_demo_command(request: CliRequest) -> CliOutput needs { std.sys.Fs, std.sy
         .Err(.Failed { message }) => cli_error(1, message),
     }
 }
+fn show_showcase_entry(mut writer: std.json.Writer, name: str, case_name: str, ok: bool, detail: str) {
+    writer.begin_object()
+    writer.key("name")
+    writer.str(name)
+    writer.key("case")
+    writer.str(case_name)
+    writer.key("status")
+    writer.str(if ok { "ok" } else { "failed" })
+    writer.key("detail")
+    writer.str(detail)
+    writer.end_object()
+}
 
+// Default-offline showcase runner: enumerates all eight applications, runs
+// each default fixture case, and emits a JSON summary with zero provider
+// calls. Live batch mode requires explicit --consent and --budget and stops at
+// the cap; while the BJ-017 gate is closed it fails before any provider call.
+fn run_showcase_command(request: CliRequest) -> CliOutput needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    let provider_name = request.provider ?? "fixture"
+    if provider_name == "typesafe" {
+        let budget = match request.budget {
+            .Some(value) => value,
+            .None => return cli_error(2, "live showcase batch requires an explicit --budget N (per-run cap)"),
+        }
+        if !request.consent {
+            return cli_error(2, "live showcase batch requires explicit --consent before any provider call")
+        }
+        let _ = budget
+        let _ = request.profile_name
+        return cli_error(2, "live showcase batch is blocked: BJ-017 transport gate is closed; zero provider calls made (budget=${budget})")
+    }
+    if provider_name != "fixture" {
+        return cli_error(2, "showcase supports --provider fixture (default offline) or explicit gated typesafe")
+    }
+    if request.budget is .Some(_) || request.consent {
+        return cli_error(2, "--budget and --consent are only valid for explicit live showcase batches")
+    }
+    let names: Vec<str> = ["bloodguard", "bloodrouter", "bloodvision", "bloodui", "bloodaudit", "bloodsearch", "bloodsentinel", "bloodreplay"]
+    let cases: Vec<str> = ["safe-read", "engineering", "red-component", "travel", "clean-sample", "refund-charge", "benign-text", "accepted-replay"]
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("provider")
+    writer.str("fixture")
+    writer.key("provenance")
+    writer.str("fixture (offline synthetic; not model output)")
+    writer.key("provider_calls")
+    writer.u64(0)
+    writer.key("budget")
+    writer.u64(8)
+    writer.key("apps")
+    writer.begin_array()
+    let all_ok = true
+    let index: u64 = 0
+    while index < names.len() {
+        let name = names[index]
+        let case_name = cases[index]
+        let app = AppOptions { context: .None, input_text: .None, model: request.model.clone() }
+        match run_demo(name, case_name, "fixture", request.fixtures, app) {
+            .Ok(report) => show_showcase_entry(mut writer, name, case_name, true, report.lines().get_cloned(0) ?? ""),
+            .Err(error) => {
+                all_ok = false
+                let detail = match error {
+                    .UnknownDemo => "unknown-demo",
+                    .UnknownCase => "unknown-case",
+                    .UnsupportedProvider => "unsupported-provider",
+                    .Failed { message } => message,
+                }
+                show_showcase_entry(mut writer, name, case_name, false, detail)
+            },
+        }
+        index += 1
+    }
+    writer.end_array()
+    writer.key("summary")
+    writer.str(if all_ok { "all eight fixture journeys passed offline with zero provider calls" } else { "one or more fixture journeys failed" })
+    writer.end_object()
+    CliOutput { exit_code: if all_ok { 0 } else { 1 }, stdout: "${writer.finish()}\n", stderr: "" }
+}

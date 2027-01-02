@@ -84,3 +84,59 @@ test "stdin secret input is bounded and removes one line ending" {
 test "protected file credentials fail closed without verified ownership checks" {
     assert protected_file_store_opt_in() is .Err(.ProtectedFileUnavailable)
 }
+
+test "credential resolution follows explicit environment stored precedence without fallback" {
+    let .Ok(explicit) = secret_from_text("explicit-canary") else {
+        assert false
+        return
+    }
+    let .Ok(stored) = secret_from_text("stored-canary") else {
+        assert false
+        return
+    }
+    let .Ok(from_explicit) = resolve_credential_ordered(.Some(explicit), .Some("environment-canary"), .Some(copy_secret(stored))) else {
+        assert false
+        return
+    }
+    let .Some(chosen) = from_explicit else {
+        assert false
+        return
+    }
+    assert chosen.source is .Explicit
+    assert secret_expose(chosen.secret) == "explicit-canary"
+
+    let .Ok(from_environment) = resolve_credential_ordered(.None, .Some("environment-canary"), .Some(copy_secret(stored))) else {
+        assert false
+        return
+    }
+    let .Some(chosen) = from_environment else {
+        assert false
+        return
+    }
+    assert chosen.source is .Environment
+    assert secret_expose(chosen.secret) == "environment-canary"
+
+    let .Ok(from_stored) = resolve_credential_ordered(.None, .None, .Some(stored)) else {
+        assert false
+        return
+    }
+    let .Some(chosen) = from_stored else {
+        assert false
+        return
+    }
+    assert chosen.source is .Stored
+    assert secret_expose(chosen.secret) == "stored-canary"
+
+    let .Ok(none) = resolve_credential_ordered(.None, .None, .None) else {
+        assert false
+        return
+    }
+    assert none is .None
+
+    // An invalid selected environment value fails closed; it never falls
+    // through to a stored credential.
+    assert resolve_credential_ordered(.None, .Some("bad\nvalue"), .Some(copy_secret(Secret { value: std.Redacted.new("stored-canary") }))) is .Err(.InvalidSecret)
+    let empty: Option<Secret> = .None
+    assert resolve_credential_ordered(.None, .Some(""), .Some(copy_secret(Secret { value: std.Redacted.new("stored-canary") }))) is .Err(.InvalidSecret)
+    let _ = empty
+}

@@ -1,18 +1,19 @@
 # Package consumption, distribution and installation
 
-Verified with Blood 0.0.28 on Linux x86_64 (the only tested platform). Every
+Verified with Blood 0.0.30 on Linux x86_64 (the only tested platform). Every
 claim below was checked against the actual tooling; nothing here is inferred
 from documentation that was not confirmed by running the commands.
 
 ## Version reconciliation (BJ3-011)
 
-The manifest version is `0.3.0`, set at release per the brief; the mismatch
-between the old manifest (`0.1.0`) and the documented line was reconciled
-before release and the CHANGELOG and release notes carry the same version.
+The manifest version remains `0.3.0` (v0.4.0 prerelease draft, blocked release
+criteria). On Blood 0.0.30 the CLI entry was split into the `cli_app` member
+(`bloodjev_cli.main`) so the `bloodjev` library package has no host-providing
+main and remains consumable from external packages.
 
 ## Registry publication: blocked
 
-The Blood 0.0.28 toolchain has no publication command. `blood --help` lists
+The Blood 0.0.30 toolchain has no publication command. `blood --help` lists
 `new`, `check`, `test`, `build`, `run`, `lint`, `map`, `show`, `profile`,
 `bench`, `pkg` and `toolchain`; `blood pkg` covers
 `add|remove|update|lock|fetch|why|info|search` only. The package catalog
@@ -38,13 +39,15 @@ Package {
     entry: "bloodjev_consumer.main"
     deps: [
         Dep { name: "bloodjev", source: .Path { path: "../bloodjev" }, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "tls", source: .Path { path: "../bloodjev/vendor/tls" }, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Path { path: "../bloodjev/vendor/tls.awslc" }, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }
 
 # workspace.blood at the common ancestor
 Workspace {
-    members: ["bloodjev", "bloodjev/vendor/tls", "bloodjev/vendor/tls.awslc", "bloodjev-consumer"]
-    toolchain: "0.0.28"
+    members: ["bloodjev", "bloodjev/cli_app", "bloodjev/vendor/tls", "bloodjev/vendor/tls.awslc", "bloodjev-consumer"]
+    toolchain: "0.0.30"
 }
 ```
 
@@ -57,8 +60,13 @@ Verified steps and results:
    because `bloodjev` depends on the `tls.awslc` package.
 3. The consumer's `main` imports the public facade by qualified name
    (`bloodjev.JevClient`, `bloodjev.Transport.Scripted`, ...) and executes
-   one offline typed decision through an injected scripted transport.
-4. `blood build bloodjev_consumer.main` produced a native binary; running it
+   one offline typed decision through an injected scripted transport. On
+   Blood 0.0.30 the consumer root `main` must provide
+   `{ std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live }` and list the
+   vendored `tls` / `tls.awslc` path deps; the CLI program lives in the
+   separate `cli_app` (`bloodjev_cli.main`) member so the `bloodjev` library
+   stays consumable.
+4. `blood build consumer.main` produced a native binary; running it
    from `/tmp` and from `/` printed the typed decision and exited 0. The
    binary needs **no runtime assets** and is independent of the current
    working directory.
@@ -69,8 +77,13 @@ Constraints found while verifying:
   the workspace (an absolute path is refused), so cross-tree consumption
   requires the workspace declaration above.
 - A path dependency must be a member of one workspace at the common
-  ancestor; `bloodjev`'s own members (`vendor/tls`, `vendor/tls.awslc`) must
-  be listed too.
+  ancestor; `bloodjev`'s own members (`cli_app`, `vendor/tls`,
+  `vendor/tls.awslc`) must be listed too.
+- On Blood 0.0.30 the consumer root `main` must provide
+  `{ std.sys.Threads.Live, tls.awslc.Sys, tls.awslc.Live }` and list `tls` /
+  `tls.awslc` path deps; JevClient operations require `tls.Tls` even for an
+  injected scripted transport. Verified offline consumer build ran from /tmp
+  with exit 0 and `offline decision ok: value noul=0.95`.
 
 ## Native library dependencies
 
@@ -114,6 +127,6 @@ The distributable unit is the source tree (`git archive HEAD` inspection:
 ## Live use on an approved build: blocked
 
 Live use requires the BJ-017 transport security gate, which stays closed in
-0.3.0 (`task-0003`, separate maintainer approval). Verification of live use
+v0.4.0 prerelease (`task-0003`, separate maintainer approval). Verification of live use
 on an approved supported build is therefore BLOCKED and no live result is
 claimed.

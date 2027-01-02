@@ -31,6 +31,8 @@ fn empty_request(action: CliAction) -> CliRequest {
         use_stdin: false,
         live: false,
         json_out: false,
+        budget: .None,
+        consent: false,
     }
 }
 
@@ -213,6 +215,19 @@ fn assign_value_flag(mut request: CliRequest, flag: str, value: str) -> Result<(
         request.dir_path = .Some(value.clone())
         return .Ok(())
     }
+    if flag == "--budget" {
+        if request.budget is .Some(_) {
+            return .Err(())
+        }
+        let budget = std.num.parse_u64(value) catch {
+            _ => return .Err(()),
+        }
+        if budget == 0 || budget > 1000 {
+            return .Err(())
+        }
+        request.budget = .Some(budget)
+        return .Ok(())
+    }
     if flag == "--choices" {
         // Comma-separated form; `--choice` is the repeatable alternative for
         // values containing commas. Mixing the two is ambiguous and refused.
@@ -270,6 +285,14 @@ fn parse_command_flags(args: [str], start: u64, action: CliAction) -> Result<Cli
                 return .Err(())
             }
             request.live = true
+            index += 1
+            continue
+        }
+        if flag == "--consent" {
+            if request.consent {
+                return .Err(())
+            }
+            request.consent = true
             index += 1
             continue
         }
@@ -338,6 +361,8 @@ fn flags_allowed(action: CliAction, request: CliRequest) -> bool {
     let allow_case = false
     let allow_fixtures = false
     let allow_record = false
+    let allow_budget = false
+    let allow_consent = false
     match action {
         .Ask | .Score => {
             allow_context = true
@@ -390,6 +415,14 @@ fn flags_allowed(action: CliAction, request: CliRequest) -> bool {
             allow_provider = true
             allow_fixtures = true
         },
+        .Showcase => {
+            allow_provider = true
+            allow_profile = true
+            allow_model = true
+            allow_fixtures = true
+            allow_budget = true
+            allow_consent = true
+        },
         .Demo => {
             allow_name = true
             allow_case = true
@@ -435,6 +468,12 @@ fn flags_allowed(action: CliAction, request: CliRequest) -> bool {
         return false
     }
     if !allow_fixtures && request.fixtures is .Some(_) {
+        return false
+    }
+    if !allow_budget && request.budget is .Some(_) {
+        return false
+    }
+    if !allow_consent && request.consent {
         return false
     }
     if action != .Doctor && request.live {
@@ -527,7 +566,7 @@ fn parse_cli(args: [str]) -> Result<CliRequest, ()> {
             .AuthLogin
         } else if sub == "status" {
             .AuthStatus
-        } else if sub == "test" {
+        } else if sub == "test" || sub == "verify" {
             .AuthTest
         } else if sub == "logout" {
             .AuthLogout
@@ -587,6 +626,15 @@ fn parse_cli(args: [str]) -> Result<CliRequest, ()> {
     }
     if command == "playground" {
         return finish_parse(parse_command_flags(args, 1, .Playground)?)
+    }
+    if command == "showcase" {
+        return finish_parse(parse_command_flags(args, 1, .Showcase)?)
+    }
+    if command == "studio" {
+        if args.len() != 1 {
+            return .Err(())
+        }
+        return .Ok(empty_request(.Studio))
     }
     if command == "doctor" {
         if args.len() > 3 {

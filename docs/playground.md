@@ -3,7 +3,9 @@
 `bloodjev playground` is an explicit, line-oriented terminal session over the
 `JevClient` SDK facade (BJ3-009). It is a control surface for trying typed
 decisions: every input is a command, and nothing executes until `:execute`.
-The web UI is an optional follow-up and is not part of 0.3.0.
+The web browser Studio is blocked (see [docs/studio.md](studio.md)); this
+terminal session is the documented fallback and includes `:status` and offline
+`:validate`.
 
 ## Providers
 
@@ -25,9 +27,13 @@ end with Ctrl-D).
 `:kind noul|choice|score|box`, `:question TEXT`, `:context TEXT`,
 `:choices a,b,c`, `:image FILE`, `:model ID`, `:policy 0.9|none`,
 `:confirm-upload yes`, `:cancel`, `:execute`, `:export contract`,
-`:export evidence`, `:show`, `:clear`, `:quit`. Score uses the documented
+`:export evidence`, `:show`, `:status`, `:validate`, `:clear`, `:quit`.
+Score uses the documented
 two-level minor/major legend. Settings are session commands; the provider is
-fixed at startup (`--provider`, `--profile`, `--model`).
+fixed at startup (`--provider`, `--profile`, `--model`). `:status` displays
+provider, live gate, credential source presence (never a value) and budget.
+`:validate` compiles the current contract offline and prints its fingerprint
+with zero requests.
 
 ## Guarantees
 

@@ -19,15 +19,15 @@ exactly what it authorizes.
    - redacted model discovery (`GET /v1/models`), recorded without headers;
    - one single decision (noul) with bounded synthetic input.
 
-   **Phase 2 (5 provider calls, separately authorized after reviewing
+   **Phase 2 (6 provider calls, separately authorized after reviewing
    phase 1):**
    - the four supported primitives (noul, choice, score, box) with bounded
      synthetic inputs;
-   - one bundle decision.
+   - one bundle decision;
+   - one external consumer facade check (`bloodjev-consumer`).
 
-   The consumer package runs one live check through the same facade
-   (`bloodjev-consumer`), included in phase 2.
-
+   Total proposed maximum: 8 calls (phase 1 = 2, phase 2 = 6). Attempted
+   requests, including failures, count; no automatic retries.
 3. **Evidence**: every check records redacted evidence per
    `docs/evidence-recording.md` (no auth headers, no raw credentials; request
    and response metadata with bounded bodies where explicitly opted in).
@@ -57,3 +57,14 @@ live checks are one-shot and bounded by the call counts above.
    phase 2.
 4. Phase 2 checks after separate authorization; include the consumer check.
 5. Re-close the gate; run the full suite again; record counts.
+
+## v0.4.0 budget reconciliation
+
+The BJ4 brief resolves the earlier ambiguity: phase 1 proposes 2 calls and
+phase 2 proposes 6 calls (four primitives, one bundle, one external consumer
+facade check), for a maximum of 8 attempted calls. Attempted requests
+including failures count; stop on unexpected errors/security issues/exhausted
+budget. Phase 2 still requires separate approval after phase 1 evidence.
+Permanent activation remains a separate security decision. Status at this
+iteration: no approval, key or live evidence supplied; 0 calls made; gate
+closed.

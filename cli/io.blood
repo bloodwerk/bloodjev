@@ -122,7 +122,7 @@ fn read_inputs(move request: CliRequest) -> Result<CliInputs, CliOutput> needs {
             }
             .Ok(CliInputs { primary: context, primary_path: .None, state_text: .None, contract_text: .None })
         },
-        .Locate | .ModelsList | .Init | .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout | .ConfigShow | .ConfigPath | .ProfileList | .ProfileCreate | .ProfileUse | .ProfileRemove | .Doctor | .DemoList | .DemoRun | .Playground | .Help => {
+        .Locate | .ModelsList | .Init | .AuthLogin | .AuthStatus | .AuthTest | .AuthLogout | .ConfigShow | .ConfigPath | .ProfileList | .ProfileCreate | .ProfileUse | .ProfileRemove | .Doctor | .DemoList | .DemoRun | .Playground | .Studio | .Showcase | .Help => {
             .Ok(CliInputs { primary: "", primary_path: .None, state_text: .None, contract_text: .None })
         },
         _ => {

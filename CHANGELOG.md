@@ -5,6 +5,29 @@ with the remaining-risk register live in
 [docs/release-notes-0.2.0.md](docs/release-notes-0.2.0.md). Nothing is published
 or tagged without authorization. The proposed 0.3.0 notes with the remaining-
 risk register live in [docs/release-notes-0.3.0.md](docs/release-notes-0.3.0.md).
+The current v0.4.0 prerelease draft and blockers live in
+[docs/release-notes-0.4.0.md](docs/release-notes-0.4.0.md).
+
+## [0.4.0] - proposed prerelease (manifest remains 0.3.0)
+
+### Added
+
+- Credential resolution contract and local auth status diagnostics
+  (BJ4-002); persistent storage remains blocked pending approval.
+- `showcase` offline-first eight-app runner with explicit gated live-batch
+  flags; Studio blocker command and playground `:status`/`:validate`
+  (BJ4-005/006).
+- Expanded local `doctor`, `auth verify` alias and profile timeout propagation.
+
+### Changed
+
+- Toolchain migrated to Blood 0.0.30; client score-level capability aligned
+  with the protocol limit; activation budget reconciled to 8 calls.
+
+### Blocked
+
+- Persistent credential backend, live verification/activation, live showcase
+  budgets, browser Studio and registry publication.
 
 ## [0.3.0] - proposed
 

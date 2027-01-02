@@ -1,5 +1,4 @@
 Package {
-    entry: "bloodjev.main"
     name: "bloodjev"
     version: "0.3.0"
 
